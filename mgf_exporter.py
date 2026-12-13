@@ -70,6 +70,30 @@ def plan_mgf_outputs(inputs, output_dir, suffix=""):
     return result
 
 
+def _publish_new(stage, target):
+    """Publish a complete file without replacing an existing output.
+
+    A hard link cannot overwrite an output created by another converter in
+    the meantime. Filesystems without hard links (exFAT, FAT32, some network
+    shares) instead reserve the name with an exclusive create, then move the
+    complete file over that empty placeholder.
+    """
+    try:
+        os.link(stage, target)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)  # FileExistsError if taken
+    os.close(fd)
+    try:
+        os.replace(stage, target)
+    except BaseException:
+        Path(target).unlink(missing_ok=True)
+        raise
+
+
 @dataclass
 class MGFExportSummary:
     output: Path
@@ -457,9 +481,7 @@ class MGFExporter:
                         backups[target] = backup
                     os.replace(stage, target)
                 else:
-                    # A hard link publishes a complete file and cannot overwrite
-                    # an output created by another converter in the meantime.
-                    os.link(stage, target)
+                    _publish_new(stage, target)
                 installed.append(target)
         except BaseException:
             for target in installed:

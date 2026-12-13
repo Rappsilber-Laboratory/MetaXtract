@@ -191,10 +191,30 @@ class MGFExporterTests(unittest.TestCase):
                 raise OSError("disk full")
             return link(source, target)
 
-        with patch("mgf_exporter.os.link", side_effect=fail_companion):
+        replace = os.replace
+
+        def fail_companion_replace(source, target):
+            if str(target).endswith(".tsv"):
+                raise OSError("disk full")
+            return replace(source, target)
+
+        # Both the hard link and the no-hard-link fallback fail for the TSV.
+        with patch("mgf_exporter.os.link", side_effect=fail_companion), \
+                patch("mgf_exporter.os.replace", side_effect=fail_companion_replace):
             with self.assertRaises(OSError):
                 MGFExporter().export(self.reader, self.output)
         self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_filesystem_without_hard_links_still_publishes(self):
+        with patch("mgf_exporter.os.link", side_effect=PermissionError("Operation not permitted")):
+            result = MGFExporter().export(self.reader, self.output)
+            self.assertEqual(result.spectra_written, 3)
+            self.assertIn("BEGIN IONS", self.output.read_text())
+            self.assertTrue(result.metadata.exists())
+            with self.assertRaises(FileExistsError):
+                MGFExporter().export(self.reader, self.output)
+        self.assertEqual(sorted(p.name for p in self.output.parent.iterdir()),
+                         ["example.mgf", "example.mgf.metadata.tsv"])
 
     def test_overwrite_publication_failure_restores_both_old_files(self):
         import os
