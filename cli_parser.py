@@ -593,11 +593,25 @@ def run_cli(args):
 
     convert_mgf = bool(getattr(args, "convert_mgf", False) or cfg_outputs.get("convert_mgf", False))
     cfg_mgf = _cfg_get(cfg, ["mgf"], {}) or {}
-    mgf_exporter = MGFExporter(
-        acquisition=getattr(args, "mgf_acquisition", None) or cfg_mgf.get("acquisition", "recorded"),
-        overwrite=bool(getattr(args, "mgf_overwrite", False) or cfg_mgf.get("overwrite", False)),
-        peak_mode=getattr(args, "mgf_peak_mode", None) or cfg_mgf.get("peak_mode", "centroid"),
-    ) if convert_mgf else None
+    mgf_exporters = []
+    if convert_mgf:
+        levels = getattr(args, "mgf_ms_levels", None) or cfg_mgf.get("ms_levels") or [2]
+        try:
+            for level in sorted({int(level) for level in levels}, reverse=True):
+                mgf_exporters.append(MGFExporter(
+                    acquisition=getattr(args, "mgf_acquisition", None) or cfg_mgf.get("acquisition", "recorded"),
+                    overwrite=bool(getattr(args, "mgf_overwrite", False) or cfg_mgf.get("overwrite", False)),
+                    peak_mode=getattr(args, "mgf_peak_mode", None) or cfg_mgf.get("peak_mode", "centroid"),
+                    ms_level=level,
+                    columns=getattr(args, "mgf_columns", None) or cfg_mgf.get("columns") or (),
+                    scan_range=getattr(args, "mgf_scan_range", None) or cfg_mgf.get("scan_range"),
+                    rt_range=getattr(args, "mgf_rt_range", None) or cfg_mgf.get("rt_range_minutes"),
+                    title_scan_header=not getattr(args, "mgf_no_scan_header", False)
+                    and bool(cfg_mgf.get("title_scan_header", True)),
+                ))
+        except (TypeError, ValueError) as exc:
+            print(f"[ERROR] Invalid MGF settings: {exc}")
+            sys.exit(1)
     mgf_failures = 0
 
     cfg_vis = _cfg_get(cfg, ["visualisation"], {}) or {}
@@ -637,9 +651,15 @@ def run_cli(args):
     proc_inputs = cmp_inputs if (multi_cmp and cmp_inputs) else inputs
     if convert_mgf:
         proc_inputs = list(dict.fromkeys(str(Path(p).resolve()) for p in proc_inputs))
-    mgf_outputs = plan_mgf_outputs(proc_inputs, outdir) if convert_mgf else {}
+    mgf_outputs = {
+        exporter.ms_level: plan_mgf_outputs(
+            proc_inputs, outdir, "" if exporter.ms_level == 2 else f"_MS{exporter.ms_level}")
+        for exporter in mgf_exporters
+    }
+    for exporter in mgf_exporters:
+        print(f"[INFO] MGF settings: {exporter.describe_settings()}")
     if convert_mgf:
-        print(f"[INFO] MGF precursor policy: {mgf_exporter.acquisition}. "
+        print(f"[INFO] MGF precursor policy: {mgf_exporters[0].acquisition}. "
               "DIA mode omits precursor charge/intensity; "
               "this conversion does not deconvolve DIA spectra.")
 
@@ -725,24 +745,30 @@ def run_cli(args):
         sample_out = os.path.join(outdir, base)
         os.makedirs(sample_out, exist_ok=True)
         
-        if convert_mgf:
+        for exporter in mgf_exporters:
+            level = f"MS{exporter.ms_level}"
             try:
-                total = max(0, raw_parser.LastSpectrumNumber - raw_parser.FirstSpectrumNumber + 1)
-                with tqdm(total=total, desc=f"MGF {file_index}/{len(proc_inputs)} {base}", unit="scan") as bar:
+                with tqdm(total=0, desc=f"MGF {level} {file_index}/{len(proc_inputs)} {base}", unit="scan") as bar:
                     def mgf_progress(examined, total, written):
+                        if bar.total != total:
+                            bar.reset(total=total)
                         bar.set_postfix(spectra=written, refresh=False)
                         bar.update(examined - bar.n)
-                    summary = mgf_exporter.export(
-                        raw_parser, mgf_outputs[str(Path(input_file).resolve())],
+                    summary = exporter.export(
+                        raw_parser, mgf_outputs[exporter.ms_level][str(Path(input_file).resolve())],
                         on_progress=mgf_progress, should_stop=stop_event.is_set,
                     )
                 print(f"[INFO] {summary.describe()}")
             except InterruptedError:
                 stop_event.set()
             except Exception as exc:
+                if not mgf_failed:
+                    mgf_failures += 1
                 mgf_failed = True
-                mgf_failures += 1
-                print(f"[ERROR] MGF conversion failed for {input_file}: {exc}")
+                print(f"[ERROR] MGF {level} conversion failed for {input_file}: {exc}")
+            if stop_event.is_set():
+                break
+        if convert_mgf:
             if stop_event.is_set():
                 raw_parser.CloseRAWFile()
                 break

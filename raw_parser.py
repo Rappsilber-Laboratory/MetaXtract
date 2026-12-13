@@ -1855,23 +1855,68 @@ class MetaXtract:
             return np.array([[], []])
 
 
-    def GetMGFSpectrumFromScanNumber(self, scanNumber: int, *, peak_mode="centroid") -> dict:
-        """Read one MS2 spectrum; reject scans at another MS level."""
-        result = self.GetMGFScanData(scanNumber, peak_mode=peak_mode)
+    # Optional per-peak arrays of Thermo centroid (label) streams, by MGF column.
+    MGF_STREAM_ARRAYS = {
+        "resolution": "Resolutions",
+        "noise": "Noises",
+        "baseline": "Baselines",
+        "charge": "Charges",
+    }
+
+    def GetMGFSpectrumFromScanNumber(self, scanNumber: int, *, peak_mode="centroid",
+                                     ms_level=2, peak_arrays=()) -> dict:
+        """Read one spectrum; reject scans at another MS level."""
+        result = self.GetMGFScanData(scanNumber, peak_mode=peak_mode, ms_level=ms_level,
+                                     peak_arrays=peak_arrays)
         if result is None:
-            raise ValueError(f"Scan {scanNumber} is not MS2")
+            raise ValueError(f"Scan {scanNumber} is not MS{ms_level}")
         return result
 
-    def GetMGFScanData(self, scanNumber: int, *, peak_mode="centroid") -> dict | None:
-        """Return MS2 data, or None for another MS level.
+    @staticmethod
+    def _mgf_scan_header(scan_filter) -> str:
+        to_string = getattr(scan_filter, "ToString", None)
+        try:
+            return str(to_string()).strip() if callable(to_string) else ""
+        except Exception:
+            return ""
+
+    def _mgf_stream_arrays(self, stream, masses, names):
+        """Return requested label-stream arrays aligned with ``masses``."""
+        arrays = {}
+        if stream is None or not names:
+            return arrays
+        stream_masses = DotNetArrayToNPArray(getattr(stream, "Masses", None), float)
+        if len(stream_masses) != len(masses) or not np.allclose(
+                np.asarray(stream_masses, dtype=float), np.asarray(masses, dtype=float),
+                rtol=0, atol=1e-9, equal_nan=True):
+            return arrays
+        for name in names:
+            source = getattr(stream, self.MGF_STREAM_ARRAYS[name], None)
+            if source is None:
+                continue
+            values = DotNetArrayToNPArray(source, float)
+            if len(values) == len(masses):
+                arrays[name] = values
+        return arrays
+
+    def GetMGFScanData(self, scanNumber: int, *, peak_mode="centroid", ms_level=2,
+                       peak_arrays=()) -> dict | None:
+        """Return MS1 or MS2 data, or None for another MS level.
 
         Include reference/exception-labelled peaks, as msconvert does. Recorded
         mode preserves profile points (including zeros); centroid mode uses
         stored label data or vendor centroiding, never profile fallback.
+        ``peak_arrays`` names optional label-stream arrays (resolution, noise,
+        baseline, charge); they are returned only when aligned with the peaks.
         """
         from mgf_exporter import finite_number, PEAK_MODES
         if peak_mode not in PEAK_MODES:
             raise ValueError(f"Unknown MGF peak mode: {peak_mode}")
+        if ms_level not in (1, 2):
+            raise ValueError(f"Unsupported MGF MS level: {ms_level}")
+        unknown = set(peak_arrays) - set(self.MGF_STREAM_ARRAYS)
+        if unknown:
+            raise ValueError(f"Unknown MGF peak arrays: {sorted(unknown)}")
 
         def number(value):
             if isinstance(value, str):
@@ -1884,58 +1929,82 @@ class MetaXtract:
         order = int(IScanEventBase(event).MSOrder)
         if order < 1:
             raise ValueError(f"Missing MS order for scan {scanNumber}")
-        if order != 2:
-            if order == 1:
-                self._mgf_last_ms1_scan = scanNumber
+        if order == 1:
+            self._mgf_last_ms1_scan = scanNumber
+        if order != ms_level:
             return None
         stats = self.source.GetScanStatsForScanNumber(scanNumber)
         scan_filter = self.source.GetFilterForScanNumber(scanNumber)
         if stats is None or scan_filter is None:
             raise ValueError(f"Missing scan data for scan {scanNumber}")
-
-        trailer = {}
-        extra = self.source.GetTrailerExtraInformation(scanNumber)
-        if extra is not None:
-            trailer = {str(k).rstrip(":").strip(): v
-                       for k, v in zip(extra.Labels or [], extra.Values or [])}
-        mono = number(trailer.get("Monoisotopic M/Z"))
-        # Formatted trailer Values truncate monoisotopic m/z to four decimals.
-        # The indexed object API exposes the original full-precision double.
-        if extra is not None:
-            for index, label in enumerate(extra.Labels or []):
-                if str(label).rstrip(":").strip() == "Monoisotopic M/Z":
-                    try:
-                        precise_mono = number(self.source.GetTrailerExtraValue(scanNumber, index))
-                        if precise_mono is not None:
-                            mono = precise_mono
-                    except Exception:
-                        pass  # Older SDKs can still use the formatted value.
-                    break
-        reaction = event.GetReaction(0)
-        target = number(scan_filter.GetMass(0))
-        if target is None or target <= 0:
-            target = number(getattr(reaction, "PrecursorMass", None))
-        width = number(trailer.get("MS2 Isolation Width"))
-        if width is None or width <= 0:
-            width = number(getattr(reaction, "IsolationWidth", None))
         polarity = str(scan_filter.Polarity)
-        recorded_charge = number(trailer.get("Charge State"))
-        charge = None
-        if recorded_charge is not None and recorded_charge > 0 and recorded_charge.is_integer():
-            if polarity.casefold() in ("positive", "negative"):
-                charge = int(recorded_charge) * (-1 if polarity.casefold() == "negative" else 1)
+        result = {
+            "ms_level": order,
+            "polarity": polarity,
+            "scan_header": self._mgf_scan_header(scan_filter),
+            "spectrum_type": "centroid" if stats.IsCentroidScan else "profile",
+            "retention_time_minutes": number(self.source.RetentionTimeFromScanNumber(scanNumber)),
+        }
+
+        if order == 2:
+            trailer = {}
+            extra = self.source.GetTrailerExtraInformation(scanNumber)
+            if extra is not None:
+                trailer = {str(k).rstrip(":").strip(): v
+                           for k, v in zip(extra.Labels or [], extra.Values or [])}
+            mono = number(trailer.get("Monoisotopic M/Z"))
+            # Formatted trailer Values truncate monoisotopic m/z to four decimals.
+            # The indexed object API exposes the original full-precision double.
+            if extra is not None:
+                for index, label in enumerate(extra.Labels or []):
+                    if str(label).rstrip(":").strip() == "Monoisotopic M/Z":
+                        try:
+                            precise_mono = number(self.source.GetTrailerExtraValue(scanNumber, index))
+                            if precise_mono is not None:
+                                mono = precise_mono
+                        except Exception:
+                            pass  # Older SDKs can still use the formatted value.
+                        break
+            reaction = event.GetReaction(0)
+            target = number(scan_filter.GetMass(0))
+            if target is None or target <= 0:
+                target = number(getattr(reaction, "PrecursorMass", None))
+            width = number(trailer.get("MS2 Isolation Width"))
+            if width is None or width <= 0:
+                width = number(getattr(reaction, "IsolationWidth", None))
+            recorded_charge = number(trailer.get("Charge State"))
+            charge = None
+            if recorded_charge is not None and recorded_charge > 0 and recorded_charge.is_integer():
+                if polarity.casefold() in ("positive", "negative"):
+                    charge = int(recorded_charge) * (-1 if polarity.casefold() == "negative" else 1)
+            result.update({
+                "monoisotopic_mz": mono,
+                "master_scan": number(trailer.get("Master Scan Number")),
+                "isolation_target_mz": target, "isolation_width_mz": width,
+                "isolation_offset_mz": number(getattr(reaction, "IsolationWidthOffset", None)),
+                "charge": charge,
+                "precursor_intensity": number(trailer.get("Precursor Intensity")),
+            })
 
         # This flag affects segmented scans and Scan.FromFile. Restore it before
         # returning so other exports using the same open RAW reader keep their
         # original settings. GetCentroidStream's boolean is explicit as well.
         previous_include = self.source.IncludeReferenceAndExceptionData
         self.source.IncludeReferenceAndExceptionData = True
+        stream = None
         try:
             if peak_mode == "recorded":
                 segmented = self.source.GetSegmentedScanFromScanNumber(scanNumber, stats)
                 masses = DotNetArrayToNPArray(segmented.Positions, float)
                 intensities = DotNetArrayToNPArray(segmented.Intensities, float)
                 peak_source = "stored_centroid" if stats.IsCentroidScan else "stored_profile"
+                if peak_arrays and stats.IsCentroidScan:
+                    # Stored centroids usually equal the label stream; arrays
+                    # are attached only when the m/z values match exactly.
+                    try:
+                        stream = self.source.GetCentroidStream(scanNumber, True)
+                    except Exception:
+                        stream = None
             else:
                 try:
                     stream = self.source.GetCentroidStream(scanNumber, True)
@@ -1946,6 +2015,7 @@ class MetaXtract:
                     intensities = DotNetArrayToNPArray(stream.Intensities, float)
                     peak_source = "stored_centroid" if stats.IsCentroidScan else "stored_centroid_stream"
                 elif stats.IsCentroidScan:
+                    stream = None
                     segmented = self.source.GetSegmentedScanFromScanNumber(scanNumber, stats)
                     masses = DotNetArrayToNPArray(segmented.Positions, float)
                     intensities = DotNetArrayToNPArray(segmented.Intensities, float)
@@ -1959,20 +2029,81 @@ class MetaXtract:
                     masses = DotNetArrayToNPArray(stream.Masses, float)
                     intensities = DotNetArrayToNPArray(stream.Intensities, float)
                     peak_source = "vendor_centroiding"
+            arrays = self._mgf_stream_arrays(stream, masses, tuple(peak_arrays)) if peak_arrays else {}
         finally:
             self.source.IncludeReferenceAndExceptionData = previous_include
 
-        return {
+        result.update({
             "masses": masses, "intensities": intensities,
-            "monoisotopic_mz": mono,
-            "master_scan": number(trailer.get("Master Scan Number")),
-            "isolation_target_mz": target, "isolation_width_mz": width,
-            "isolation_offset_mz": number(getattr(reaction, "IsolationWidthOffset", None)),
-            "charge": charge, "polarity": polarity,
-            "precursor_intensity": number(trailer.get("Precursor Intensity")),
-            "retention_time_minutes": number(self.source.RetentionTimeFromScanNumber(scanNumber)),
+            "peak_arrays": arrays,
             "centroid_source": peak_source if peak_source != "stored_profile" else "",
             "peak_source": peak_source,
+        })
+        return result
+
+    def GetMGFRetentionTime(self, scanNumber: int):
+        """Retention time in minutes, used to select an MGF RT range."""
+        from mgf_exporter import finite_number
+        return finite_number(self.source.RetentionTimeFromScanNumber(scanNumber))
+
+    def InspectMGFContent(self, ms_level: int = 2, sample_limit: int = 4000, array_probe: int = 5) -> dict:
+        """Quickly describe what an MGF export of one MS level can contain.
+
+        Scans are sampled evenly (at most ``sample_limit``) to count centroid
+        and profile spectra; the first ``array_probe`` spectra of that level
+        are checked for label-stream arrays (resolution, noise, ...).
+        """
+        first = int(self.FirstSpectrumNumber)
+        last = int(self.LastSpectrumNumber)
+        total = max(0, last - first + 1)
+        if total <= sample_limit:
+            scans = range(first, last + 1)
+        else:
+            scans = sorted(set(np.linspace(first, last, sample_limit).round().astype(int).tolist()))
+        counts = {"centroid": 0, "profile": 0}
+        examined = 0
+        arrays = set()
+        probed = 0
+        headers = []
+        for scan in scans:
+            try:
+                event = self.source.GetScanEventForScanNumber(scan)
+                if event is None or int(IScanEventBase(event).MSOrder) != ms_level:
+                    examined += 1
+                    continue
+                examined += 1
+                stats = self.source.GetScanStatsForScanNumber(scan)
+                counts["centroid" if stats.IsCentroidScan else "profile"] += 1
+                if probed < array_probe:
+                    probed += 1
+                    if len(headers) < 3:
+                        header = self._mgf_scan_header(self.source.GetFilterForScanNumber(scan))
+                        if header and header not in headers:
+                            headers.append(header)
+                    try:
+                        stream = self.source.GetCentroidStream(scan, True)
+                    except Exception:
+                        stream = None
+                    if stream is not None and stream.Length > 0:
+                        arrays.update(("mz", "intensity"))
+                        for name, attribute in self.MGF_STREAM_ARRAYS.items():
+                            values = getattr(stream, attribute, None)
+                            if values is not None and len(values) == stream.Length:
+                                arrays.add(name)
+                    else:
+                        arrays.update(("mz", "intensity"))
+            except Exception:
+                continue
+        found = counts["centroid"] + counts["profile"]
+        estimated = found if examined >= total else int(round(found * total / max(1, examined)))
+        return {
+            "ms_level": ms_level,
+            "first_scan": first, "last_scan": last,
+            "start_rt_minutes": float(self.StartTime), "end_rt_minutes": float(self.EndTime),
+            "sampled_scans": examined, "sampled": examined < total,
+            "level_scans": estimated,
+            "centroid_scans": counts["centroid"], "profile_scans": counts["profile"],
+            "arrays": sorted(arrays), "example_headers": headers,
         }
 
     def GetMGFPrecursorIntensityFromScanNumber(self, scanNumber, isolation_mz, width, master_scan=None):

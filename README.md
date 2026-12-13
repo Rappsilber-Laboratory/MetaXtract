@@ -22,7 +22,7 @@ MetaXtract is a hybrid tool for extracting, analysing, and visualising data from
   - MS1 and MS2 scan headers
   - MS1 and MS2 technical trailer details
   - MS1 and MS2 peak lists with the extended peak list of MS2
-- Converts RAW MS2 spectra to standard MGF with scan progress and cancellation
+- Converts RAW MS2 and MS1 spectra to MGF with selectable peak columns, scan/RT ranges, scan progress and cancellation
 - Exports data as:
   - CSV / TSV
   - Parquet (peak lists)
@@ -73,8 +73,20 @@ python main.py --config /path/to/config.yml
 
 ### Convert RAW files to MGF
 
-In the GUI, check **Convert to MGF (MS2 spectra)**, select one or more RAW
-files and an output directory, then click **Run**. The progress bar and label
+In the GUI, check **Convert to MGF (MS2)** and/or **Convert to MGF (MS1)**.
+Each opens an options popup (reopen it with **Options…**) that inspects a
+selected RAW file and shows its scan and retention-time ranges, how many
+scans of that level are centroid or profile, an example scan header, and
+which per-peak arrays exist. In the popup choose:
+
+- peak columns: m/z and intensity always come first, optionally followed by
+  resolution, noise, baseline, charge and intensity/noise (signal-to-noise);
+- whether TITLE includes the scan header (filter string);
+- centroid or recorded (profile) peaks, and for MS2 the precursor policy;
+- all scans, a scan range (equal start and end exports one scan), or a
+  retention-time range in minutes.
+
+Then select an output directory and click **Run**. The progress bar and label
 show the current file, scans examined, and spectra written. **Stop** cancels
 conversion without publishing partial MGF files. Select other outputs to run
 conversion alongside metadata extraction, or leave them unchecked for MGF only.
@@ -84,8 +96,8 @@ python main.py --input data/small.RAW data/MS2_MS1_orbitrap.raw \
   --output-dir output/mgf --convert-mgf
 ```
 
-The exporter writes `<output-dir>/<sample>/<sample>.mgf` and a companion
-`<sample>.mgf.metadata.tsv`. Equal sample basenames from different directories
+The exporter writes `<output-dir>/<sample>/<sample>.mgf` (MS2) and/or
+`<sample>_MS1.mgf` (MS1), each with a companion `.mgf.metadata.tsv`. Equal sample basenames from different directories
 receive stable path-based suffixes. Duplicate input paths are processed once.
 Existing MGF or companion files are protected; use `--mgf-overwrite` or the GUI's
 **Replace existing MGF outputs** option to replace them.
@@ -123,6 +135,27 @@ precursor m/z source, polarity, centroid source, and skipped-scan reasons.
 See [MGF format documentation](https://www.matrixscience.com/help/data_file_help.html)
 and [DIA/chimeric spectra](https://www.matrixscience.com/help/chimeric_spectra.html).
 
+MS1 blocks contain `TITLE`, `SCANS` and `RTINSECONDS` (no precursor). Profile
+MS1 scans use their stored label (centroid) data or Thermo centroiding in
+centroid mode; profile scans that cannot be centroided are skipped with a reason.
+Choose recorded peaks to write the profile points instead. Each spectrum's
+recorded type (centroid/profile) and scan header are listed in the TSV.
+
+Extra peak columns come from Thermo centroid (label) streams and follow m/z and
+intensity in the fixed order resolution, noise, baseline, charge,
+intensity/noise. A value that a scan does not provide is written as `NaN`, for
+example for ion-trap spectra or recorded profile points; the TSV's
+`missing_peak_arrays` column and the run summary report this. Extra columns are
+not part of the standard MGF format, and some search engines reject them.
+
+```bash
+python main.py --input sample.raw --output-dir output/mgf --convert-mgf \
+  --mgf-ms-levels 1 2 --mgf-columns noise baseline charge signal_to_noise \
+  --mgf-rt-range 10 20          # or: --mgf-scan-range 1500 1500
+```
+
+`--mgf-no-scan-header` removes the scan header from TITLE.
+
 For an explicitly DIA run:
 
 ```bash
@@ -159,6 +192,11 @@ mgf:
   acquisition: recorded
   peak_mode: centroid
   overwrite: false
+  ms_levels: [2]          # [1, 2] adds <sample>_MS1.mgf
+  columns: []             # resolution, noise, baseline, charge, signal_to_noise
+  title_scan_header: true
+  scan_range: null        # [first, last]
+  rt_range_minutes: null  # [start, end]
 ```
 
 CLI runs show scan progress and a per-file summary. Conversion failures are

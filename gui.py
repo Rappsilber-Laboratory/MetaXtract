@@ -11,7 +11,7 @@ import threading
 from datetime import datetime
 from pathlib import Path
 import traceback
-from PySide6.QtCore import QObject, Signal, Slot, QThread, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Signal, Slot, QThread, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHeaderView,
@@ -30,9 +31,11 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QProgressBar,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QSpacerItem,
+    QSpinBox,
     QTextEdit,
     QTableWidget,
     QTableWidgetItem,
@@ -43,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from raw_parser import MetaXtract
-from mgf_exporter import MGFExporter, plan_mgf_outputs
+from mgf_exporter import MGFExporter, OPTIONAL_PEAK_COLUMNS, PEAK_COLUMN_LABELS, plan_mgf_outputs
 from version import VERSION
 from plotly_visualizer import (
     PlotlyMS1Visualizer,
@@ -305,10 +308,7 @@ class _ExtractionWorker(QObject):
         ms1_peaklist_export: bool = False,
         ms2_technical_details_export: bool = False,
         ms1_technical_details_export: bool = False,
-        convert_mgf: bool = False,
-        mgf_acquisition: str = "recorded",
-        mgf_overwrite: bool = False,
-        mgf_peak_mode: str = "centroid",
+        mgf_settings: list[dict] | None = None,
         
     ):
         super().__init__()
@@ -327,8 +327,9 @@ class _ExtractionWorker(QObject):
         self.ms1_technical_details_export = bool(ms1_technical_details_export)
         self.cmp_files = (cmp_files or [])
         self.sdrf_payload = sdrf_payload or {}
-        self.convert_mgf = bool(convert_mgf)
-        self.mgf_exporter = MGFExporter(mgf_acquisition, mgf_overwrite, peak_mode=mgf_peak_mode)
+        # One exporter per requested MS level; MS1 files get an "_MS1" suffix.
+        self.mgf_exporters = [MGFExporter(**settings) for settings in (mgf_settings or [])]
+        self.convert_mgf = bool(self.mgf_exporters)
         self._stop_event = threading.Event()
         self._current_raw_parser = None
         self._file_usage_monitor: FileUsageMonitor | None = None
@@ -728,12 +729,17 @@ class _ExtractionWorker(QObject):
             processed_files = [p for p in self.selected_files if cmp_set is None or p in cmp_set]
             if self.convert_mgf:
                 processed_files = list(dict.fromkeys(str(Path(p).resolve()) for p in processed_files))
-            mgf_outputs = plan_mgf_outputs(processed_files, global_out) if self.convert_mgf else {}
+            mgf_outputs = {
+                exporter.ms_level: plan_mgf_outputs(
+                    processed_files, global_out, "" if exporter.ms_level == 2 else f"_MS{exporter.ms_level}")
+                for exporter in self.mgf_exporters
+            }
             mgf_failures = []
-            if self.convert_mgf:
-                self.log.emit(f"[INFO] MGF precursor policy: {self.mgf_exporter.acquisition}. "
-                              "DIA mode omits precursor charge/intensity. "
-                              "This conversion does not deconvolve DIA spectra.")
+            for exporter in self.mgf_exporters:
+                self.log.emit(f"[INFO] MGF settings: {exporter.describe_settings()}")
+                if exporter.ms_level == 2:
+                    self.log.emit("[INFO] DIA mode omits precursor charge/intensity. "
+                                  "This conversion does not deconvolve DIA spectra.")
 
             for file_index, selected_file in enumerate(processed_files, 1):
                 mgf_failed = False
@@ -781,16 +787,17 @@ class _ExtractionWorker(QObject):
                 if self.plotly_enabled and not self.selected_header_options_ms1:
                     self.selected_header_options_ms1 = ["Scan Start Time (min)"]
                     
-                if self.convert_mgf:
+                for exporter in self.mgf_exporters:
+                    level = f"MS{exporter.ms_level}"
                     try:
-                        def mgf_progress(examined, total, written):
+                        def mgf_progress(examined, total, written, level=level):
                             self.progress.emit(min(99, int(examined * 100 / max(1, total))))
                             self.progress_text.emit(
-                                f"MGF · File {file_index}/{len(processed_files)} · {base} · "
+                                f"MGF {level} · File {file_index}/{len(processed_files)} · {base} · "
                                 f"{examined}/{total} scans · {written} spectra written"
                             )
-                        summary = self.mgf_exporter.export(
-                            raw_parser, mgf_outputs[str(Path(selected_file).resolve())],
+                        summary = exporter.export(
+                            raw_parser, mgf_outputs[exporter.ms_level][str(Path(selected_file).resolve())],
                             on_progress=mgf_progress, should_stop=self.should_stop,
                         )
                         self.progress.emit(100)
@@ -798,11 +805,15 @@ class _ExtractionWorker(QObject):
                     except InterruptedError:
                         raise
                     except Exception as exc:
+                        if not mgf_failed:
+                            mgf_failures.append(selected_file)
                         mgf_failed = True
-                        mgf_failures.append(selected_file)
-                        self.log.emit(f"[ERROR] MGF conversion failed for {selected_file}: {exc}")
+                        self.log.emit(f"[ERROR] MGF {level} conversion failed for {selected_file}: {exc}")
                     if self.should_stop():
                         break
+                if self.convert_mgf and self.should_stop():
+                    break
+                if self.convert_mgf:
                     self.progress_text.emit(f"File {file_index}/{len(processed_files)} · {base} · completing exports")
 
                 info_tsv_path = None
@@ -1023,6 +1034,316 @@ class _ExtractionWorker(QObject):
             except Exception:
                 pass
             self.failed.emit(f"{e}\n\n{tb}")
+
+MGF_DIALOG_STYLE = """
+QDialog#mgfOptionsDialog { background: #0f1115; color: #e9eef5; }
+QScrollArea#mgfScroll { border: none; background: #0f1115; }
+QScrollArea#mgfScroll > QWidget#qt_scrollarea_viewport { background: #0f1115; border-radius: 0; }
+QWidget#mgfContent { background: #0f1115; }
+QLabel, QCheckBox, QRadioButton { color: #e9eef5; font-size: 12px; background: transparent; }
+QCheckBox:disabled, QRadioButton:disabled, QLabel:disabled { color: #8fa0b6; }
+QGroupBox {
+    background: #0b0d12; color: #e9eef5; border: 1px solid #2a3242;
+    border-radius: 14px; margin-top: 12px; padding: 12px 10px 10px 10px;
+}
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: #ffffff; font-weight: 900; }
+QCheckBox, QRadioButton { spacing: 10px; }
+QCheckBox::indicator, QRadioButton::indicator { width: 16px; height: 16px; }
+QCheckBox::indicator:unchecked { border: 1px solid #48556f; background: #161a22; border-radius: 4px; }
+QCheckBox::indicator:checked { border: 1px solid #c21f45; background: #7a001a; border-radius: 4px; }
+QCheckBox::indicator:checked:disabled { border: 1px solid #48556f; background: #4a2630; }
+QRadioButton::indicator:unchecked { border: 1px solid #48556f; background: #161a22; border-radius: 8px; }
+QRadioButton::indicator:checked { border: 4px solid #161a22; background: #c21f45; border-radius: 8px; }
+QComboBox, QSpinBox, QDoubleSpinBox {
+    background: #161a22; color: #e9eef5; border: 1px solid #364158; border-radius: 7px;
+    padding: 5px 8px; min-height: 20px;
+    selection-background-color: #7a001a; selection-color: #ffffff;
+}
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border: 1px solid #c21f45; }
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { background: #11141b; color: #5d6a80; border-color: #262d3b; }
+QComboBox::drop-down { background: #202737; border: none; border-left: 1px solid #364158;
+    border-top-right-radius: 7px; border-bottom-right-radius: 7px; width: 24px; }
+QComboBox QAbstractItemView { background: #161a22; color: #e9eef5; border: 1px solid #364158;
+    selection-background-color: #7a001a; selection-color: #ffffff; outline: none; }
+QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {
+    background: #202737; border: none; border-left: 1px solid #364158; width: 18px; }
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover { background: #7a001a; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow { width: 0; height: 0; border-left: 4px solid transparent;
+    border-right: 4px solid transparent; border-bottom: 5px solid #e9eef5; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow { width: 0; height: 0; border-left: 4px solid transparent;
+    border-right: 4px solid transparent; border-top: 5px solid #e9eef5; }
+QPushButton { background: #7a001a; color: #ffffff; border: 1px solid #a00023;
+    border-radius: 10px; padding: 8px 16px; font-weight: 700; }
+QPushButton:hover { background: #920020; border-color: #c21f45; }
+QPushButton:pressed { background: #600014; }
+QScrollBar:vertical { background: #0b0d12; width: 10px; border: none; margin: 0; }
+QScrollBar::handle:vertical { background: #48556f; border-radius: 5px; min-height: 24px; }
+QScrollBar::handle:vertical:hover { background: #65738e; }
+QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page { background: transparent; border: none; }
+QToolTip { background: #202737; color: #ffffff; border: 1px solid #48556f; padding: 5px; }
+"""
+
+
+class MGFOptionsDialog(QDialog):
+    """Choose what an MS1 or MS2 MGF export writes, after inspecting a RAW file."""
+
+    _inspection_cache: dict[tuple[str, int], dict] = {}
+
+    def __init__(self, ms_level: int, files: list[str], settings: dict | None = None, parent=None):
+        super().__init__(parent)
+        self.ms_level = int(ms_level)
+        self.files = list(files)
+        self.settings: dict | None = None
+        self.setWindowTitle(f"Convert to MGF (MS{self.ms_level}) options")
+        self.setObjectName("mgfOptionsDialog")
+        self.setMinimumSize(660, 420)
+        self.setStyleSheet(MGF_DIALOG_STYLE)
+        previous = settings or {}
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(14, 14, 14, 14)
+        outer.setSpacing(10)
+        # All options scroll; OK/Cancel stay visible below the scroll area.
+        scroll = QScrollArea(self)
+        scroll.setObjectName("mgfScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget(scroll)
+        content.setObjectName("mgfContent")
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(4, 4, 10, 4)
+        lay.setSpacing(10)
+
+        inspect_box = QGroupBox("Inspect RAW file", self)
+        inspect = QVBoxLayout(inspect_box)
+        self.file_combo = QComboBox(self)
+        for path in self.files:
+            self.file_combo.addItem(os.path.basename(path), path)
+        inspect.addWidget(self.file_combo)
+        self.inspect_label = QLabel(self)
+        self.inspect_label.setWordWrap(True)
+        self.inspect_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        inspect.addWidget(self.inspect_label)
+        lay.addWidget(inspect_box)
+
+        columns_box = QGroupBox("Peak columns (one line per peak, in this order)", self)
+        columns = QVBoxLayout(columns_box)
+        self.column_boxes: dict[str, QCheckBox] = {}
+        for key in ("mz", "intensity") + OPTIONAL_PEAK_COLUMNS:
+            cb = QCheckBox(self._column_text(key), self)
+            if key in ("mz", "intensity"):
+                cb.setChecked(True)
+                cb.setEnabled(False)
+            else:
+                cb.setChecked(key in (previous.get("columns") or ()))
+            self.column_boxes[key] = cb
+            columns.addWidget(cb)
+        columns_note = QLabel(
+            "Extra columns are not part of the standard MGF format; values a scan does not "
+            "provide are written as NaN. intensity/noise is calculated per peak.", self)
+        columns_note.setWordWrap(True)
+        columns.addWidget(columns_note)
+        lay.addWidget(columns_box)
+
+        spectra_box = QGroupBox("Spectra", self)
+        spectra = QVBoxLayout(spectra_box)
+        self.cb_header = QCheckBox("Add the scan header (filter string) to each TITLE", self)
+        self.cb_header.setChecked(previous.get("title_scan_header", True))
+        spectra.addWidget(self.cb_header)
+        peaks = QHBoxLayout()
+        peaks.addWidget(QLabel("Peaks", self))
+        self.peak_mode = QComboBox(self)
+        self.peak_mode.addItem("Centroid (stored centroids, label data or vendor centroiding)", "centroid")
+        self.peak_mode.addItem("Recorded (keep profile points and zeros as stored)", "recorded")
+        self.peak_mode.setCurrentIndex(max(0, self.peak_mode.findData(previous.get("peak_mode", "centroid"))))
+        peaks.addWidget(self.peak_mode, 1)
+        spectra.addLayout(peaks)
+        self.acquisition = None
+        if self.ms_level == 2:
+            precursor = QHBoxLayout()
+            precursor.addWidget(QLabel("Precursor data", self))
+            self.acquisition = QComboBox(self)
+            self.acquisition.addItem("Use recorded precursor data", "recorded")
+            self.acquisition.addItem("DDA", "dda")
+            self.acquisition.addItem("DIA window spectra (no deconvolution)", "dia")
+            self.acquisition.setCurrentIndex(max(0, self.acquisition.findData(previous.get("acquisition", "recorded"))))
+            precursor.addWidget(self.acquisition, 1)
+            spectra.addLayout(precursor)
+        lay.addWidget(spectra_box)
+
+        range_box = QGroupBox("Scans to export", self)
+        ranges = QVBoxLayout(range_box)
+        self.rb_all = QRadioButton("All scans", self)
+        self.rb_scans = QRadioButton("Scan range (inclusive; equal start and end exports one scan)", self)
+        self.rb_rt = QRadioButton("Retention time range (minutes, inclusive)", self)
+        self.scan_start, self.scan_end = QSpinBox(self), QSpinBox(self)
+        self.rt_start, self.rt_end = QDoubleSpinBox(self), QDoubleSpinBox(self)
+        for spin in (self.scan_start, self.scan_end, self.rt_start, self.rt_end):
+            spin.setMinimumWidth(130)
+            spin.setFocusPolicy(Qt.StrongFocus)
+            spin.setAccelerated(True)
+            spin.installEventFilter(self)
+        for spin in (self.scan_start, self.scan_end):
+            spin.setRange(0, 100_000_000)
+        for spin in (self.rt_start, self.rt_end):
+            spin.setRange(0, 100_000)
+            spin.setDecimals(4)
+            spin.setSuffix(" min")
+        ranges.addWidget(self.rb_all)
+        for radio, start, end in ((self.rb_scans, self.scan_start, self.scan_end),
+                                  (self.rb_rt, self.rt_start, self.rt_end)):
+            ranges.addWidget(radio)
+            row = QHBoxLayout()
+            row.setContentsMargins(28, 0, 0, 0)
+            row.addWidget(QLabel("from", self))
+            row.addWidget(start)
+            row.addSpacing(8)
+            row.addWidget(QLabel("to", self))
+            row.addWidget(end)
+            row.addStretch(1)
+            ranges.addLayout(row)
+            radio.toggled.connect(start.setEnabled)
+            radio.toggled.connect(end.setEnabled)
+            start.setEnabled(False)
+            end.setEnabled(False)
+        ranges_note = QLabel("Ranges apply to every selected RAW file.", self)
+        ranges_note.setWordWrap(True)
+        ranges.addWidget(ranges_note)
+        lay.addWidget(range_box)
+
+        self.cb_overwrite = QCheckBox("Replace existing MGF outputs", self)
+        self.cb_overwrite.setChecked(bool(previous.get("overwrite", False)))
+        lay.addWidget(self.cb_overwrite)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel, ok = QPushButton("Cancel", self), QPushButton("OK", self)
+        ok.setDefault(True)
+        buttons.addWidget(cancel)
+        buttons.addWidget(ok)
+        outer.addLayout(buttons)
+        cancel.clicked.connect(self.reject)
+        ok.clicked.connect(self._accept)
+
+        self.file_combo.currentIndexChanged.connect(lambda _index: self._inspect(set_ranges=False))
+        self._inspect(set_ranges=True)
+        if previous.get("scan_range"):
+            self.scan_start.setValue(int(previous["scan_range"][0]))
+            self.scan_end.setValue(int(previous["scan_range"][1]))
+            self.rb_scans.setChecked(True)
+        elif previous.get("rt_range"):
+            self.rt_start.setValue(float(previous["rt_range"][0]))
+            self.rt_end.setValue(float(previous["rt_range"][1]))
+            self.rb_rt.setChecked(True)
+        else:
+            self.rb_all.setChecked(True)
+
+    def eventFilter(self, obj, event):
+        # A wheel over an unfocused spin box scrolls the dialog instead of
+        # silently changing a scan or RT value.
+        if event.type() == QEvent.Wheel and isinstance(obj, (QSpinBox, QDoubleSpinBox)) and not obj.hasFocus():
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        screen = self.screen().availableGeometry() if self.screen() else None
+        if screen is not None:
+            self.resize(min(760, screen.width() - 80), min(self.sizeHint().height() + 300, screen.height() - 80))
+
+    @staticmethod
+    def _column_text(key, found=None):
+        text = PEAK_COLUMN_LABELS[key]
+        if key == "signal_to_noise":
+            text += " (signal-to-noise; needs noise)"
+        if found is not None and key not in ("mz", "intensity"):
+            needed = "noise" if key == "signal_to_noise" else key
+            text += "  ✓ found" if needed in found else "  — not found in inspected scans"
+        return text
+
+    def _inspect(self, set_ranges):
+        path = self.file_combo.currentData()
+        if not path:
+            self.inspect_label.setText("Select RAW files to inspect their contents.")
+            return
+        key = (str(path), self.ms_level)
+        info = self._inspection_cache.get(key)
+        if info is None:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            reader = None
+            try:
+                reader = MetaXtract(path)
+                info = reader.InspectMGFContent(self.ms_level)
+                self._inspection_cache[key] = info
+            except Exception as exc:
+                self.inspect_label.setText(f"Could not inspect {os.path.basename(path)}: {exc}")
+                return
+            finally:
+                if reader is not None:
+                    safe_call(lambda: reader.CloseRAWFile(), None)
+                QApplication.restoreOverrideCursor()
+        approx = "≈" if info["sampled"] else ""
+        found = set(info["arrays"])
+        lines = [
+            f"Scans {info['first_scan']}–{info['last_scan']}; "
+            f"RT {info['start_rt_minutes']:.4f}–{info['end_rt_minutes']:.4f} min.",
+            f"MS{self.ms_level} scans: {approx}{info['level_scans']} "
+            f"(sampled: {info['centroid_scans']} centroid, {info['profile_scans']} profile).",
+            "Arrays found: " + (", ".join(PEAK_COLUMN_LABELS[a] for a in
+                                          ("mz", "intensity") + OPTIONAL_PEAK_COLUMNS if a in found) or "none"),
+        ]
+        if info["profile_scans"]:
+            lines.append("Profile scans: Centroid uses their label data or vendor centroiding; "
+                         "Recorded writes the profile points (extra arrays are then unavailable).")
+        if info["example_headers"]:
+            lines.append("Example scan header: " + info["example_headers"][0])
+        if not info["level_scans"]:
+            lines.append(f"No MS{self.ms_level} scans were found in this file.")
+        self.inspect_label.setText("\n".join(lines))
+        for name, cb in self.column_boxes.items():
+            cb.setText(self._column_text(name, found))
+        if set_ranges:
+            self.scan_start.setValue(info["first_scan"])
+            self.scan_end.setValue(info["last_scan"])
+            self.rt_start.setValue(max(0.0, info["start_rt_minutes"]))
+            self.rt_end.setValue(max(0.0, info["end_rt_minutes"]))
+
+    def _accept(self):
+        scan_range = rt_range = None
+        if self.rb_scans.isChecked():
+            scan_range = (self.scan_start.value(), self.scan_end.value())
+            if scan_range[0] > scan_range[1]:
+                QMessageBox.critical(self, "Error", "The first scan must not be after the last scan.")
+                return
+        elif self.rb_rt.isChecked():
+            rt_range = (self.rt_start.value(), self.rt_end.value())
+            if rt_range[0] > rt_range[1]:
+                QMessageBox.critical(self, "Error", "The RT range start must not be after its end.")
+                return
+        self.settings = {
+            "ms_level": self.ms_level,
+            "acquisition": self.acquisition.currentData() if self.acquisition else "recorded",
+            "peak_mode": self.peak_mode.currentData(),
+            "columns": [k for k in OPTIONAL_PEAK_COLUMNS if self.column_boxes[k].isChecked()],
+            "title_scan_header": self.cb_header.isChecked(),
+            "scan_range": scan_range,
+            "rt_range": rt_range,
+            "overwrite": self.cb_overwrite.isChecked(),
+        }
+        self.accept()
+
+    @staticmethod
+    def summary(settings: dict | None) -> str:
+        if not settings:
+            return "not configured"
+        try:
+            return MGFExporter(**settings).describe_settings()
+        except ValueError as exc:
+            return f"invalid: {exc}"
+
 
 class ComparisonSamplePickerDialog(QDialog):
     def __init__(self, files: list[str], parent=None):
@@ -1640,27 +1961,23 @@ class MetaXtract_GUI(QMainWindow):
         self.cb_ms2_technical_details = QCheckBox("Export MS2 technical details", self)
         self.cb_ms1_technical_details = QCheckBox("Export MS1 technical details", self)
         self.cb_sdrf = QCheckBox("Export SDRF-Proteomics metadata (.sdrf.tsv)", self)
-        self.cb_mgf = QCheckBox("Convert to MGF (MS2 spectra)", self)
-        self.mgf_acquisition = QComboBox(self)
-        self.mgf_acquisition.addItem("Use recorded precursor data", "recorded")
-        self.mgf_acquisition.addItem("DDA", "dda")
-        self.mgf_acquisition.addItem("DIA window spectra", "dia")
-        self.mgf_acquisition.setToolTip(
-            "Recorded: preserve available precursor data without guessing DDA/DIA. "
-            "DIA: use isolation-target m/z and omit precursor charge/intensity."
-        )
-        self.mgf_acquisition.setEnabled(False)
-        self.mgf_peak_mode = QComboBox(self)
-        self.mgf_peak_mode.addItem("Centroid peaks (default)", "centroid")
-        self.mgf_peak_mode.addItem("Recorded peaks (preserve profile data)", "recorded")
-        self.mgf_peak_mode.setToolTip("Use recorded peaks to match an msconvert export without peak picking, including zero-intensity profile points.")
-        self.mgf_peak_mode.setEnabled(False)
-        self.cb_mgf_overwrite = QCheckBox("Replace existing MGF outputs", self)
-        self.cb_mgf_overwrite.setEnabled(False)
-        self.mgf_note = QLabel("DIA export keeps window spectra; it does not separate individual precursors.", self)
-        self.mgf_note.setWordWrap(True)
-        self.mgf_note.setVisible(False)
-        self.cb_mgf.toggled.connect(self._mgf_selection_changed)
+        # MGF conversion: one checkbox per MS level; each opens an options dialog.
+        self.mgf_settings: dict[int, dict] = {}
+        self.cb_mgf_levels: dict[int, QCheckBox] = {}
+        self.mgf_option_buttons: dict[int, QPushButton] = {}
+        self.mgf_summaries: dict[int, QLabel] = {}
+        for level in (2, 1):
+            cb = QCheckBox(f"Convert to MGF (MS{level})", self)
+            button = QPushButton("Options…", self)
+            button.setEnabled(False)
+            label = QLabel("", self)
+            label.setWordWrap(True)
+            label.setVisible(False)
+            cb.toggled.connect(lambda checked, level=level: self._mgf_selection_changed(level, checked))
+            button.clicked.connect(lambda _checked=False, level=level: self._configure_mgf(level))
+            self.cb_mgf_levels[level] = cb
+            self.mgf_option_buttons[level] = button
+            self.mgf_summaries[level] = label
         #self.cb_hdf5 = QCheckBox("AnnData (HDF5 .h5ad) [MS2 only]", self)
         
         self.cb_multi_cmp = QCheckBox("Multi-sample comparison (choose 2 or more samples)", self)
@@ -1675,17 +1992,13 @@ class MetaXtract_GUI(QMainWindow):
         opt.addWidget(self.cb_ms2_technical_details)
         opt.addWidget(self.cb_ms1_technical_details)
         opt.addWidget(self.cb_sdrf)
-        opt.addWidget(self.cb_mgf)
-        mgf_options = QHBoxLayout()
-        mgf_options.addWidget(QLabel("MGF precursor data", self))
-        mgf_options.addWidget(self.mgf_acquisition)
-        mgf_options.addWidget(self.cb_mgf_overwrite)
-        opt.addLayout(mgf_options)
-        mgf_peaks = QHBoxLayout()
-        mgf_peaks.addWidget(QLabel("MGF peaks", self))
-        mgf_peaks.addWidget(self.mgf_peak_mode, 1)
-        opt.addLayout(mgf_peaks)
-        opt.addWidget(self.mgf_note)
+        for level in (2, 1):
+            row = QHBoxLayout()
+            row.addWidget(self.cb_mgf_levels[level])
+            row.addWidget(self.mgf_option_buttons[level])
+            row.addStretch(1)
+            opt.addLayout(row)
+            opt.addWidget(self.mgf_summaries[level])
         #opt.addWidget(self.cb_hdf5)
         main.addWidget(gb_opt)
 
@@ -1812,13 +2125,23 @@ class MetaXtract_GUI(QMainWindow):
             QApplication.restoreOverrideCursor()
         return detected, failures
 
-    def _mgf_selection_changed(self, enabled):
-        self.mgf_acquisition.setEnabled(enabled)
-        self.mgf_peak_mode.setEnabled(enabled)
-        self.cb_mgf_overwrite.setEnabled(enabled)
-        self.mgf_note.setVisible(enabled)
-        if enabled and not self.selected_files:
+    def _mgf_selection_changed(self, level, enabled):
+        self.mgf_option_buttons[level].setEnabled(enabled)
+        self.mgf_summaries[level].setVisible(enabled)
+        if not enabled:
+            return
+        if not self.selected_files:
             self.select_files()
+        if not self._configure_mgf(level):
+            self.cb_mgf_levels[level].setChecked(False)
+
+    def _configure_mgf(self, level) -> bool:
+        dlg = MGFOptionsDialog(level, list(self.selected_files or []), self.mgf_settings.get(level), self)
+        if dlg.exec() != QDialog.Accepted or dlg.settings is None:
+            return level in self.mgf_settings and self.cb_mgf_levels[level].isChecked()
+        self.mgf_settings[level] = dlg.settings
+        self.mgf_summaries[level].setText("    " + MGFOptionsDialog.summary(dlg.settings))
+        return True
 
     def select_files(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Select RAW files", "", "RAW Files (*.raw *.RAW);;All Files (*)")
@@ -1923,7 +2246,8 @@ class MetaXtract_GUI(QMainWindow):
         ms2_technical_details_export = self.cb_ms2_technical_details.isChecked()
         ms1_technical_details_export = self.cb_ms1_technical_details.isChecked()
         sdrf_enabled = self.cb_sdrf.isChecked()
-        convert_mgf = self.cb_mgf.isChecked()
+        mgf_settings = [self.mgf_settings[level] for level in (2, 1)
+                        if self.cb_mgf_levels[level].isChecked() and level in self.mgf_settings]
         #hdf5_export = self.cb_hdf5.isChecked()
         hdf5_export = False
         export_fmt = None
@@ -2005,10 +2329,7 @@ class MetaXtract_GUI(QMainWindow):
             ms1_peaklist_export=ms1_peaklist_export,
             ms2_technical_details_export=ms2_technical_details_export,
             ms1_technical_details_export=ms1_technical_details_export,
-            convert_mgf=convert_mgf,
-            mgf_acquisition=self.mgf_acquisition.currentData(),
-            mgf_overwrite=self.cb_mgf_overwrite.isChecked(),
-            mgf_peak_mode=self.mgf_peak_mode.currentData(),
+            mgf_settings=mgf_settings,
         )
         self._worker.moveToThread(self._thread)
 

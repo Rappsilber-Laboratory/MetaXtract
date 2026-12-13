@@ -40,7 +40,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--input", nargs="+", help="Path(s) to RAW files (overrides config io.input)")
     p.add_argument("--output-dir", dest="output_dir", help="Output directory (overrides config io.output_dir)")
 
-    p.add_argument("--convert-mgf", action="store_true", help="Convert RAW MS2 spectra to standard MGF")
+    p.add_argument("--convert-mgf", action="store_true",
+                   help="Convert RAW spectra to MGF (MS2 by default; see --mgf-ms-levels)")
+    p.add_argument("--mgf-ms-levels", type=int, nargs="+", choices=(1, 2), default=None,
+                   help="MS levels to export: 2 writes <sample>.mgf, 1 writes <sample>_MS1.mgf (default: 2)")
+    p.add_argument("--mgf-columns", nargs="+", default=None,
+                   choices=("resolution", "noise", "baseline", "charge", "signal_to_noise"),
+                   help="Extra per-peak columns after m/z and intensity; signal_to_noise is intensity/noise")
+    p.add_argument("--mgf-scan-range", type=int, nargs=2, metavar=("FIRST", "LAST"), default=None,
+                   help="Export only scans FIRST..LAST (inclusive; equal values export one scan)")
+    p.add_argument("--mgf-rt-range", type=float, nargs=2, metavar=("START", "END"), default=None,
+                   help="Export only scans with retention time START..END minutes (inclusive)")
+    p.add_argument("--mgf-no-scan-header", action="store_true",
+                   help="Do not add the scan header (filter string) to MGF TITLE lines")
     p.add_argument("--mgf-acquisition", choices=("recorded", "dda", "dia"), default=None,
                    help="MGF precursor policy: recorded (default), dda, or dia window spectra")
     p.add_argument("--mgf-peak-mode", choices=("centroid", "recorded"), default=None,
