@@ -7,7 +7,18 @@ MetaXtract is a hybrid tool for extracting, analysing, and visualising data from
 </div>
 <div align="center">
 
-[![bioRxiv](https://img.shields.io/badge/biorxiv-2025.11.12.687968v1-b31b1b)](https://www.biorxiv.org/content/10.1101/2025.11.12.687968v1)&nbsp;
+[![MetaXtract paper in the Journal of Proteome Research](https://img.shields.io/badge/paper-Journal_of_Proteome_Research-005A9C)](https://pubs.acs.org/jprobs/article/25/12/7002/5472391/MetaXtract-Extracting-Metadata-from-RAW-Files-for)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+[![Python ≥3.9](https://img.shields.io/badge/Python-%E2%89%A53.9-3776AB?logo=python&logoColor=white)](#installation)
+[![GUI: PySide6](https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt&logoColor=white)](#gui-options)
+[![Reports: Plotly](https://img.shields.io/badge/reports-Plotly-3F4F75?logo=plotly&logoColor=white)](#visualisation)
+[![Docker and Apptainer](https://img.shields.io/badge/containers-Docker_%7C_Apptainer-2496ED?logo=docker&logoColor=white)](#running-with-docker-or-apptainersingularity)
+[![Export formats: MGF, Parquet, and SDRF](https://img.shields.io/badge/export-MGF_%7C_Parquet_%7C_SDRF-8A2BE2)](#features)
+
+<p>
+  <img src="https://visitor-badge.laobi.icu/badge?page_id=Rappsilber-Laboratory.MetaXtract&amp;style=for-the-badge&amp;color=00d4ff" alt="MetaXtract views">
+</p>
 
 </div>
 
