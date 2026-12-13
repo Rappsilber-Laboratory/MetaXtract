@@ -86,6 +86,14 @@ which per-peak arrays exist. In the popup choose:
 - all scans, a scan range (equal start and end exports one scan), or a
   retention-time range in minutes.
 
+The popup inspects every selected file and disables what cannot work for
+them: a peak mode that cannot read their spectra (e.g. **Centroid** for
+ion-trap profile scans without centroid data), columns no file provides, and
+scan/RT ranges outside the files. **OK**, and again **Run**, dry-run the chosen
+options on each file; if anything would fail, the popup reopens with the
+reasons instead of starting the conversion. Files without scans of the chosen
+MS level are skipped and logged, not failed.
+
 Then select an output directory and click **Run**. The progress bar and label
 show the current file, scans examined, and spectra written. **Stop** cancels
 conversion without publishing partial MGF files. Select other outputs to run

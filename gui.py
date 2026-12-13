@@ -328,7 +328,12 @@ class _ExtractionWorker(QObject):
         self.cmp_files = (cmp_files or [])
         self.sdrf_payload = sdrf_payload or {}
         # One exporter per requested MS level; MS1 files get an "_MS1" suffix.
-        self.mgf_exporters = [MGFExporter(**settings) for settings in (mgf_settings or [])]
+        self.mgf_exporters = [mgf_exporter_from_settings(settings) for settings in (mgf_settings or [])]
+        # Files without scans of an exporter's MS level are skipped, not failed.
+        self.mgf_skip = {
+            int(settings["ms_level"]): {str(Path(p).resolve()) for p in settings.get("skip_files") or ()}
+            for settings in (mgf_settings or [])
+        }
         self.convert_mgf = bool(self.mgf_exporters)
         self._stop_event = threading.Event()
         self._current_raw_parser = None
@@ -789,6 +794,9 @@ class _ExtractionWorker(QObject):
                     
                 for exporter in self.mgf_exporters:
                     level = f"MS{exporter.ms_level}"
+                    if str(Path(selected_file).resolve()) in self.mgf_skip.get(exporter.ms_level, ()):
+                        self.log.emit(f"[INFO] MGF {level} skipped for {selected_file}: it has no {level} scans.")
+                        continue
                     try:
                         def mgf_progress(examined, total, written, level=level):
                             self.progress.emit(min(99, int(examined * 100 / max(1, total))))
@@ -1035,6 +1043,81 @@ class _ExtractionWorker(QObject):
                 pass
             self.failed.emit(f"{e}\n\n{tb}")
 
+# Settings keys used only by the GUI, not by MGFExporter.
+_MGF_GUI_KEYS = ("skip_files",)
+_MGF_INSPECTIONS: dict[tuple[str, int], dict] = {}
+
+
+def mgf_exporter_from_settings(settings: dict) -> MGFExporter:
+    return MGFExporter(**{k: v for k, v in settings.items() if k not in _MGF_GUI_KEYS})
+
+
+def inspect_mgf_file(path: str, ms_level: int) -> dict:
+    """Cached RAW inspection for the MGF options dialog."""
+    key = (str(Path(path).resolve()), int(ms_level))
+    if key not in _MGF_INSPECTIONS:
+        reader = MetaXtract(path)
+        try:
+            _MGF_INSPECTIONS[key] = reader.InspectMGFContent(int(ms_level))
+        finally:
+            safe_call(lambda: reader.CloseRAWFile(), None)
+    return _MGF_INSPECTIONS[key]
+
+
+def check_mgf_settings(settings: dict, files: list[str]) -> tuple[list[str], list[str]]:
+    """Dry-run MGF settings on every file before conversion starts.
+
+    Returns ``(problems, skip_files)``. Problems are selections that would make
+    the export fail; files without any scan of the MS level are skipped.
+    """
+    level = int(settings["ms_level"])
+    try:
+        exporter = mgf_exporter_from_settings(settings)
+    except ValueError as exc:
+        return [str(exc)], []
+    problems, skip = [], []
+    for path in files:
+        name = os.path.basename(path)
+        try:
+            info = inspect_mgf_file(path, level)
+        except Exception as exc:
+            problems.append(f"{name}: could not open the RAW file ({exc})")
+            continue
+        if not info["level_scans"]:
+            skip.append(path)
+            continue
+        reader = None
+        try:
+            reader = MetaXtract(path)
+            problems.extend(f"{name}: {problem}" for problem in exporter.preflight(reader))
+        except Exception as exc:
+            problems.append(f"{name}: {exc}")
+        finally:
+            if reader is not None:
+                safe_call(lambda: reader.CloseRAWFile(), None)
+    if files and len(skip) == len(files):
+        problems.append(f"None of the selected files contain MS{level} scans.")
+    return problems, skip
+
+
+# Dark message boxes and input prompts (errors, warnings, information).
+MESSAGE_BOX_STYLE = """
+QMessageBox, QInputDialog { background: #0f1115; color: #ffffff; }
+QMessageBox QLabel, QInputDialog QLabel { color: #ffffff; background: transparent; font-size: 12px; }
+QMessageBox QPushButton, QInputDialog QPushButton {
+    background: #7a001a; color: #ffffff; border: 1px solid #a00023;
+    border-radius: 10px; padding: 7px 18px; font-weight: 700; min-width: 70px;
+}
+QMessageBox QPushButton:hover, QInputDialog QPushButton:hover { background: #920020; border-color: #c21f45; }
+QMessageBox QPushButton:pressed, QInputDialog QPushButton:pressed { background: #600014; }
+QInputDialog QLineEdit {
+    background: #161a22; color: #ffffff; border: 1px solid #364158;
+    border-radius: 7px; padding: 6px 8px;
+}
+QMessageBox QTextEdit { background: #0b0d12; color: #ffffff; border: 1px solid #2a3242; }
+"""
+
+
 MGF_DIALOG_STYLE = """
 QDialog#mgfOptionsDialog { background: #0f1115; color: #e9eef5; }
 QScrollArea#mgfScroll { border: none; background: #0f1115; }
@@ -1082,42 +1165,63 @@ QScrollBar::handle:vertical { background: #48556f; border-radius: 5px; min-heigh
 QScrollBar::handle:vertical:hover { background: #65738e; }
 QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::sub-page { background: transparent; border: none; }
 QToolTip { background: #202737; color: #ffffff; border: 1px solid #48556f; padding: 5px; }
+QLabel#mgfProblems { background: #3a0d18; color: #ffffff; border: 1px solid #c21f45;
+    border-radius: 8px; padding: 8px; }
+QLabel#mgfNote { color: #c8d2e0; }
 """
 
 
 class MGFOptionsDialog(QDialog):
-    """Choose what an MS1 or MS2 MGF export writes, after inspecting a RAW file."""
+    """Choose what an MS1 or MS2 MGF export writes.
 
-    _inspection_cache: dict[tuple[str, int], dict] = {}
+    Every selected RAW file is inspected. Options that cannot work for these
+    files (centroid peaks that cannot be produced, columns no file provides,
+    ranges outside the files) are disabled, and OK dry-runs the settings on
+    each file, keeping the dialog open while anything would fail.
+    """
 
-    def __init__(self, ms_level: int, files: list[str], settings: dict | None = None, parent=None):
+    def __init__(self, ms_level: int, files: list[str], settings: dict | None = None, parent=None,
+                 problems: list[str] | None = None):
         super().__init__(parent)
         self.ms_level = int(ms_level)
-        self.files = list(files)
+        self.files = list(dict.fromkeys(files))
         self.settings: dict | None = None
+        self.infos: dict[str, dict] = {}
+        self.inspect_errors: dict[str, str] = {}
         self.setWindowTitle(f"Convert to MGF (MS{self.ms_level}) options")
         self.setObjectName("mgfOptionsDialog")
         self.setMinimumSize(660, 420)
-        self.setStyleSheet(MGF_DIALOG_STYLE)
+        self.setStyleSheet(MGF_DIALOG_STYLE + MESSAGE_BOX_STYLE)
         previous = settings or {}
         outer = QVBoxLayout(self)
         outer.setContentsMargins(14, 14, 14, 14)
         outer.setSpacing(10)
         # All options scroll; OK/Cancel stay visible below the scroll area.
-        scroll = QScrollArea(self)
-        scroll.setObjectName("mgfScroll")
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        content = QWidget(scroll)
+        self.scroll = QScrollArea(self)
+        self.scroll.setObjectName("mgfScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget(self.scroll)
         content.setObjectName("mgfContent")
-        scroll.setWidget(content)
-        outer.addWidget(scroll, 1)
+        self.scroll.setWidget(content)
+        outer.addWidget(self.scroll, 1)
         lay = QVBoxLayout(content)
         lay.setContentsMargins(4, 4, 10, 4)
         lay.setSpacing(10)
 
-        inspect_box = QGroupBox("Inspect RAW file", self)
+        self.problem_label = QLabel(self)
+        self.problem_label.setObjectName("mgfProblems")
+        self.problem_label.setWordWrap(True)
+        self.problem_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.problem_label.setVisible(False)
+        lay.addWidget(self.problem_label)
+
+        inspect_box = QGroupBox("Selected RAW files", self)
         inspect = QVBoxLayout(inspect_box)
+        self.overview_label = QLabel(self)
+        self.overview_label.setWordWrap(True)
+        inspect.addWidget(self.overview_label)
+        inspect.addWidget(QLabel("Details for file:", self))
         self.file_combo = QComboBox(self)
         for path in self.files:
             self.file_combo.addItem(os.path.basename(path), path)
@@ -1141,8 +1245,10 @@ class MGFOptionsDialog(QDialog):
             self.column_boxes[key] = cb
             columns.addWidget(cb)
         columns_note = QLabel(
-            "Extra columns are not part of the standard MGF format; values a scan does not "
-            "provide are written as NaN. intensity/noise is calculated per peak.", self)
+            "Extra columns are not part of the standard MGF format. Columns no selected file "
+            "provides are disabled; values a scan does not provide are written as NaN. "
+            "intensity/noise is calculated per peak.", self)
+        columns_note.setObjectName("mgfNote")
         columns_note.setWordWrap(True)
         columns.addWidget(columns_note)
         lay.addWidget(columns_box)
@@ -1160,6 +1266,11 @@ class MGFOptionsDialog(QDialog):
         self.peak_mode.setCurrentIndex(max(0, self.peak_mode.findData(previous.get("peak_mode", "centroid"))))
         peaks.addWidget(self.peak_mode, 1)
         spectra.addLayout(peaks)
+        self.peak_note = QLabel(self)
+        self.peak_note.setObjectName("mgfNote")
+        self.peak_note.setWordWrap(True)
+        self.peak_note.setVisible(False)
+        spectra.addWidget(self.peak_note)
         self.acquisition = None
         if self.ms_level == 2:
             precursor = QHBoxLayout()
@@ -1208,9 +1319,10 @@ class MGFOptionsDialog(QDialog):
             radio.toggled.connect(end.setEnabled)
             start.setEnabled(False)
             end.setEnabled(False)
-        ranges_note = QLabel("Ranges apply to every selected RAW file.", self)
-        ranges_note.setWordWrap(True)
-        ranges.addWidget(ranges_note)
+        self.ranges_note = QLabel(self)
+        self.ranges_note.setObjectName("mgfNote")
+        self.ranges_note.setWordWrap(True)
+        ranges.addWidget(self.ranges_note)
         lay.addWidget(range_box)
 
         self.cb_overwrite = QCheckBox("Replace existing MGF outputs", self)
@@ -1219,26 +1331,210 @@ class MGFOptionsDialog(QDialog):
 
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        cancel, ok = QPushButton("Cancel", self), QPushButton("OK", self)
-        ok.setDefault(True)
+        cancel, self.ok_button = QPushButton("Cancel", self), QPushButton("OK", self)
+        self.ok_button.setDefault(True)
         buttons.addWidget(cancel)
-        buttons.addWidget(ok)
+        buttons.addWidget(self.ok_button)
         outer.addLayout(buttons)
         cancel.clicked.connect(self.reject)
-        ok.clicked.connect(self._accept)
+        self.ok_button.clicked.connect(self._accept)
 
-        self.file_combo.currentIndexChanged.connect(lambda _index: self._inspect(set_ranges=False))
-        self._inspect(set_ranges=True)
-        if previous.get("scan_range"):
+        self._inspect_all()
+        self.file_combo.currentIndexChanged.connect(lambda _index: self._show_file_details())
+        self.peak_mode.currentIndexChanged.connect(lambda _index: self._apply_columns())
+        self._apply_constraints()
+        self._show_file_details()
+        # Restore earlier ranges only if they fit these files; otherwise fall
+        # back to all scans rather than silently squeezing them to the edge.
+        def fits(radio, start, end, values):
+            return (values and radio.isEnabled()
+                    and start.minimum() <= float(values[0]) <= float(values[1]) <= end.maximum())
+
+        self.rb_all.setChecked(True)
+        if fits(self.rb_scans, self.scan_start, self.scan_end, previous.get("scan_range")):
             self.scan_start.setValue(int(previous["scan_range"][0]))
             self.scan_end.setValue(int(previous["scan_range"][1]))
             self.rb_scans.setChecked(True)
-        elif previous.get("rt_range"):
+        elif fits(self.rb_rt, self.rt_start, self.rt_end, previous.get("rt_range")):
             self.rt_start.setValue(float(previous["rt_range"][0]))
             self.rt_end.setValue(float(previous["rt_range"][1]))
             self.rb_rt.setChecked(True)
+        elif previous.get("scan_range") or previous.get("rt_range"):
+            problems = list(problems or []) + [
+                "The earlier scan/RT range does not fit these files; it was reset to all scans."]
+        if problems:
+            self._show_problems(
+                ["The selected MGF options cannot be exported. Choose options that fit these files:"]
+                + list(problems))
+
+    # ----- inspection and constraints -------------------------------------------------
+
+    def _inspect_all(self):
+        if not self.files:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for path in self.files:
+                try:
+                    self.infos[path] = inspect_mgf_file(path, self.ms_level)
+                except Exception as exc:
+                    self.inspect_errors[path] = str(exc)
+                QApplication.processEvents()
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _level_infos(self):
+        return {path: info for path, info in self.infos.items() if info["level_scans"]}
+
+    @staticmethod
+    def _mode_works(info, mode):
+        state = info["modes"][mode]
+        return state["ok"] > 0 or not state["failed"]
+
+    def _apply_constraints(self):
+        level = f"MS{self.ms_level}"
+        infos = self._level_infos()
+        names = lambda paths: ", ".join(os.path.basename(p) for p in paths)
+        overview = []
+        if not self.files:
+            overview.append("Select RAW files to inspect them; options are checked again when you click Run.")
         else:
-            self.rb_all.setChecked(True)
+            overview.append(f"{len(infos)} of {len(self.files)} file(s) contain {level} scans.")
+        missing = [p for p in self.infos if p not in infos]
+        if missing:
+            overview.append(f"No {level} scans (will be skipped): {names(missing)}")
+        if self.inspect_errors:
+            overview.append(f"Could not be opened: {names(self.inspect_errors)}")
+        self.overview_label.setText(self._wrappable("\n".join(overview)))
+
+        problems = []
+        if self.files and not infos:
+            problems.append(f"None of the selected files contain {level} scans, so there is nothing to export.")
+        # Peak modes that fail for any file are disabled.
+        model = self.peak_mode.model()
+        blocked = {}
+        for index in range(self.peak_mode.count()):
+            mode = self.peak_mode.itemData(index)
+            bad = [p for p, info in infos.items() if not self._mode_works(info, mode)]
+            blocked[mode] = bad
+            item = model.item(index)
+            if item is not None:
+                item.setEnabled(not bad)
+        usable = [i for i in range(self.peak_mode.count()) if not blocked[self.peak_mode.itemData(i)]]
+        if usable and self.peak_mode.currentIndex() not in usable:
+            self.peak_mode.setCurrentIndex(usable[0])
+        notes = []
+        if blocked.get("centroid"):
+            notes.append(f"Centroid is unavailable: {level} profile scans in {names(blocked['centroid'])} "
+                         "have no centroid data and cannot be centroided.")
+        if blocked.get("recorded"):
+            notes.append(f"Recorded is unavailable for {names(blocked['recorded'])}.")
+        if not usable and infos:
+            problems.append(f"No peak mode can read the {level} spectra of these files.")
+        self.peak_note.setText(self._wrappable("\n".join(notes)))
+        self.peak_note.setVisible(bool(notes))
+
+        # Ranges are limited to what every file containing this level covers.
+        range_notes = []
+        if infos:
+            lo = max(i["first_scan"] for i in infos.values())
+            hi = min(i["last_scan"] for i in infos.values())
+            self.rb_scans.setEnabled(lo <= hi)
+            if lo <= hi:
+                self.scan_start.setRange(lo, hi)
+                self.scan_end.setRange(lo, hi)
+                self.scan_start.setValue(lo)
+                self.scan_end.setValue(hi)
+                range_notes.append(f"Scans {lo}–{hi} exist in every file.")
+            rt_lo = math.floor(max(i["start_rt_minutes"] for i in infos.values()) * 1e4) / 1e4
+            rt_hi = math.ceil(min(i["end_rt_minutes"] for i in infos.values()) * 1e4) / 1e4
+            self.rb_rt.setEnabled(rt_lo <= rt_hi)
+            if rt_lo <= rt_hi:
+                self.rt_start.setRange(max(0.0, rt_lo), rt_hi)
+                self.rt_end.setRange(max(0.0, rt_lo), rt_hi)
+                self.rt_start.setValue(max(0.0, rt_lo))
+                self.rt_end.setValue(rt_hi)
+                range_notes.append(f"RT {rt_lo:.4f}–{rt_hi:.4f} min is covered by every file.")
+        range_notes.append("Ranges apply to every selected RAW file.")
+        self.ranges_note.setText(" ".join(range_notes))
+        for radio in (self.rb_scans, self.rb_rt):
+            if radio.isChecked() and not radio.isEnabled():
+                self.rb_all.setChecked(True)
+
+        self._apply_columns()
+        self.ok_button.setEnabled(not problems)
+        if problems:
+            self._show_problems(problems)
+
+    def _apply_columns(self):
+        infos = self._level_infos()
+        mode = self.peak_mode.currentData()
+        if not infos:
+            for key in OPTIONAL_PEAK_COLUMNS:
+                self.column_boxes[key].setText(self._column_text(key))
+            return
+        per_file = [set(info["modes"][mode]["arrays"]) for info in infos.values()]
+        union = set().union(*per_file)
+        everywhere = set.intersection(*per_file)
+        for key in OPTIONAL_PEAK_COLUMNS:
+            needed = "noise" if key == "signal_to_noise" else key
+            cb = self.column_boxes[key]
+            if needed not in union:
+                cb.setChecked(False)
+                cb.setEnabled(False)
+                cb.setText(self._column_text(key) + f"  — not available with {mode} peaks")
+            else:
+                cb.setEnabled(True)
+                suffix = "  ✓ found" if needed in everywhere else "  ✓ found in some files (NaN in others)"
+                cb.setText(self._column_text(key) + suffix)
+
+    def _show_file_details(self):
+        path = self.file_combo.currentData()
+        if not path:
+            self.inspect_label.setText("")
+            return
+        if path in self.inspect_errors:
+            self.inspect_label.setText(f"Could not inspect {os.path.basename(path)}: {self.inspect_errors[path]}")
+            return
+        info = self.infos[path]
+        approx = "≈" if info["sampled"] else ""
+        lines = [
+            f"Scans {info['first_scan']}–{info['last_scan']}; "
+            f"RT {info['start_rt_minutes']:.4f}–{info['end_rt_minutes']:.4f} min.",
+            f"MS{self.ms_level} scans: {approx}{info['level_scans']} "
+            f"(sampled: {info['centroid_scans']} centroid, {info['profile_scans']} profile).",
+        ]
+        for mode in ("centroid", "recorded"):
+            state = info["modes"][mode]
+            if not info["probed_scans"]:
+                break
+            if state["ok"]:
+                arrays = ", ".join(PEAK_COLUMN_LABELS[a] for a in ("mz", "intensity") + OPTIONAL_PEAK_COLUMNS
+                                   if a in state["arrays"])
+                text = f"{mode.capitalize()} peaks: {state['ok']}/{info['probed_scans']} test scans read; arrays: {arrays}"
+                if state["failed"]:
+                    text += f" ({state['failed']} cannot be read and will be skipped)"
+            else:
+                text = f"{mode.capitalize()} peaks: not possible ({state['error']})"
+            lines.append(text)
+        if info["example_headers"]:
+            lines.append("Example scan header: " + info["example_headers"][0])
+        if not info["level_scans"]:
+            lines.append(f"No MS{self.ms_level} scans were found in this file; it will be skipped.")
+        self.inspect_label.setText("\n".join(lines))
+
+    @staticmethod
+    def _wrappable(text):
+        # Long RAW names have no spaces; allow line breaks after underscores.
+        return str(text).replace("_", "_\u200b")
+
+    def _show_problems(self, problems):
+        self.problem_label.setText(self._wrappable(
+            "\n".join(f"• {p}" if i else p for i, p in enumerate(problems))))
+        self.problem_label.setVisible(True)
+        self.scroll.verticalScrollBar().setValue(0)
+
+    # ----- Qt plumbing ---------------------------------------------------------------
 
     def eventFilter(self, obj, event):
         # A wheel over an unfocused spin box scrolls the dialog instead of
@@ -1255,75 +1551,25 @@ class MGFOptionsDialog(QDialog):
             self.resize(min(760, screen.width() - 80), min(self.sizeHint().height() + 300, screen.height() - 80))
 
     @staticmethod
-    def _column_text(key, found=None):
+    def _column_text(key):
         text = PEAK_COLUMN_LABELS[key]
         if key == "signal_to_noise":
             text += " (signal-to-noise; needs noise)"
-        if found is not None and key not in ("mz", "intensity"):
-            needed = "noise" if key == "signal_to_noise" else key
-            text += "  ✓ found" if needed in found else "  — not found in inspected scans"
         return text
-
-    def _inspect(self, set_ranges):
-        path = self.file_combo.currentData()
-        if not path:
-            self.inspect_label.setText("Select RAW files to inspect their contents.")
-            return
-        key = (str(path), self.ms_level)
-        info = self._inspection_cache.get(key)
-        if info is None:
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            reader = None
-            try:
-                reader = MetaXtract(path)
-                info = reader.InspectMGFContent(self.ms_level)
-                self._inspection_cache[key] = info
-            except Exception as exc:
-                self.inspect_label.setText(f"Could not inspect {os.path.basename(path)}: {exc}")
-                return
-            finally:
-                if reader is not None:
-                    safe_call(lambda: reader.CloseRAWFile(), None)
-                QApplication.restoreOverrideCursor()
-        approx = "≈" if info["sampled"] else ""
-        found = set(info["arrays"])
-        lines = [
-            f"Scans {info['first_scan']}–{info['last_scan']}; "
-            f"RT {info['start_rt_minutes']:.4f}–{info['end_rt_minutes']:.4f} min.",
-            f"MS{self.ms_level} scans: {approx}{info['level_scans']} "
-            f"(sampled: {info['centroid_scans']} centroid, {info['profile_scans']} profile).",
-            "Arrays found: " + (", ".join(PEAK_COLUMN_LABELS[a] for a in
-                                          ("mz", "intensity") + OPTIONAL_PEAK_COLUMNS if a in found) or "none"),
-        ]
-        if info["profile_scans"]:
-            lines.append("Profile scans: Centroid uses their label data or vendor centroiding; "
-                         "Recorded writes the profile points (extra arrays are then unavailable).")
-        if info["example_headers"]:
-            lines.append("Example scan header: " + info["example_headers"][0])
-        if not info["level_scans"]:
-            lines.append(f"No MS{self.ms_level} scans were found in this file.")
-        self.inspect_label.setText("\n".join(lines))
-        for name, cb in self.column_boxes.items():
-            cb.setText(self._column_text(name, found))
-        if set_ranges:
-            self.scan_start.setValue(info["first_scan"])
-            self.scan_end.setValue(info["last_scan"])
-            self.rt_start.setValue(max(0.0, info["start_rt_minutes"]))
-            self.rt_end.setValue(max(0.0, info["end_rt_minutes"]))
 
     def _accept(self):
         scan_range = rt_range = None
         if self.rb_scans.isChecked():
             scan_range = (self.scan_start.value(), self.scan_end.value())
             if scan_range[0] > scan_range[1]:
-                QMessageBox.critical(self, "Error", "The first scan must not be after the last scan.")
+                self._show_problems(["The first scan must not be after the last scan."])
                 return
         elif self.rb_rt.isChecked():
             rt_range = (self.rt_start.value(), self.rt_end.value())
             if rt_range[0] > rt_range[1]:
-                QMessageBox.critical(self, "Error", "The RT range start must not be after its end.")
+                self._show_problems(["The RT range start must not be after its end."])
                 return
-        self.settings = {
+        settings = {
             "ms_level": self.ms_level,
             "acquisition": self.acquisition.currentData() if self.acquisition else "recorded",
             "peak_mode": self.peak_mode.currentData(),
@@ -1333,6 +1579,18 @@ class MGFOptionsDialog(QDialog):
             "rt_range": rt_range,
             "overwrite": self.cb_overwrite.isChecked(),
         }
+        skip = []
+        if self.files:
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                problems, skip = check_mgf_settings(settings, self.files)
+            finally:
+                QApplication.restoreOverrideCursor()
+            if problems:
+                self._show_problems(["These options would fail; change them and click OK again:"] + problems)
+                return
+        settings["skip_files"] = skip
+        self.settings = settings
         self.accept()
 
     @staticmethod
@@ -1340,9 +1598,12 @@ class MGFOptionsDialog(QDialog):
         if not settings:
             return "not configured"
         try:
-            return MGFExporter(**settings).describe_settings()
+            text = mgf_exporter_from_settings(settings).describe_settings()
         except ValueError as exc:
             return f"invalid: {exc}"
+        if settings.get("skip_files"):
+            text += f"; skipping {len(settings['skip_files'])} file(s) without MS{settings['ms_level']} scans"
+        return text
 
 
 class ComparisonSamplePickerDialog(QDialog):
@@ -1918,6 +2179,7 @@ class MetaXtract_GUI(QMainWindow):
                 border-radius: 12px; padding: 8px;
             }
             """
+            + MESSAGE_BOX_STYLE
         )
 
         root = QWidget(self)
@@ -2246,8 +2508,6 @@ class MetaXtract_GUI(QMainWindow):
         ms2_technical_details_export = self.cb_ms2_technical_details.isChecked()
         ms1_technical_details_export = self.cb_ms1_technical_details.isChecked()
         sdrf_enabled = self.cb_sdrf.isChecked()
-        mgf_settings = [self.mgf_settings[level] for level in (2, 1)
-                        if self.cb_mgf_levels[level].isChecked() and level in self.mgf_settings]
         #hdf5_export = self.cb_hdf5.isChecked()
         hdf5_export = False
         export_fmt = None
@@ -2273,6 +2533,33 @@ class MetaXtract_GUI(QMainWindow):
                 if dlg.exec() != QDialog.Accepted:
                     return
                 cmp_files = dlg.selected
+
+        # Check MGF options against the files about to run; reopen the options
+        # dialog, with the reasons, instead of starting a conversion that fails.
+        mgf_settings = []
+        mgf_files = list(cmp_files if (multi_cmp and cmp_files) else selected_files)
+        for level in (2, 1):
+            if not self.cb_mgf_levels[level].isChecked():
+                continue
+            settings = self.mgf_settings.get(level)
+            if settings is None:
+                problems = [f"Choose the MGF MS{level} options."]
+            else:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+                try:
+                    problems, skip = check_mgf_settings(settings, mgf_files)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            if problems:
+                dlg = MGFOptionsDialog(level, mgf_files, settings, self, problems=problems)
+                if dlg.exec() != QDialog.Accepted or dlg.settings is None:
+                    return
+                settings = dlg.settings
+            else:
+                settings = dict(settings, skip_files=skip)
+            self.mgf_settings[level] = settings
+            self.mgf_summaries[level].setText("    " + MGFOptionsDialog.summary(settings))
+            mgf_settings.append(settings)
 
         sdrf_payload = None
         if sdrf_enabled:
@@ -2380,6 +2667,7 @@ def install_shutdown_handlers(app: QApplication, window: MetaXtract_GUI) -> None
 def main():
     app = QApplication(sys.argv)
     app.setFont(QFont("Segoe UI", 10))
+    app.setStyleSheet(MESSAGE_BOX_STYLE)
     w = MetaXtract_GUI()
     install_shutdown_handlers(app, w)
     w.show()

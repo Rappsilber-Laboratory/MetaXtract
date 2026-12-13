@@ -2046,12 +2046,13 @@ class MetaXtract:
         from mgf_exporter import finite_number
         return finite_number(self.source.RetentionTimeFromScanNumber(scanNumber))
 
-    def InspectMGFContent(self, ms_level: int = 2, sample_limit: int = 4000, array_probe: int = 5) -> dict:
+    def InspectMGFContent(self, ms_level: int = 2, sample_limit: int = 4000, read_probe: int = 8) -> dict:
         """Quickly describe what an MGF export of one MS level can contain.
 
         Scans are sampled evenly (at most ``sample_limit``) to count centroid
-        and profile spectra; the first ``array_probe`` spectra of that level
-        are checked for label-stream arrays (resolution, noise, ...).
+        and profile spectra. ``read_probe`` spectra of that level, spread over
+        the run, are test-read in centroid and recorded peak mode to find which
+        modes work and which per-peak arrays (resolution, noise, ...) exist.
         """
         first = int(self.FirstSpectrumNumber)
         last = int(self.LastSpectrumNumber)
@@ -2062,40 +2063,46 @@ class MetaXtract:
             scans = sorted(set(np.linspace(first, last, sample_limit).round().astype(int).tolist()))
         counts = {"centroid": 0, "profile": 0}
         examined = 0
-        arrays = set()
-        probed = 0
-        headers = []
+        level_scans = []
         for scan in scans:
+            examined += 1
             try:
                 event = self.source.GetScanEventForScanNumber(scan)
                 if event is None or int(IScanEventBase(event).MSOrder) != ms_level:
-                    examined += 1
                     continue
-                examined += 1
                 stats = self.source.GetScanStatsForScanNumber(scan)
                 counts["centroid" if stats.IsCentroidScan else "profile"] += 1
-                if probed < array_probe:
-                    probed += 1
-                    if len(headers) < 3:
-                        header = self._mgf_scan_header(self.source.GetFilterForScanNumber(scan))
-                        if header and header not in headers:
-                            headers.append(header)
-                    try:
-                        stream = self.source.GetCentroidStream(scan, True)
-                    except Exception:
-                        stream = None
-                    if stream is not None and stream.Length > 0:
-                        arrays.update(("mz", "intensity"))
-                        for name, attribute in self.MGF_STREAM_ARRAYS.items():
-                            values = getattr(stream, attribute, None)
-                            if values is not None and len(values) == stream.Length:
-                                arrays.add(name)
-                    else:
-                        arrays.update(("mz", "intensity"))
+                level_scans.append(scan)
             except Exception:
                 continue
         found = counts["centroid"] + counts["profile"]
         estimated = found if examined >= total else int(round(found * total / max(1, examined)))
+
+        if len(level_scans) > read_probe:
+            picks = np.linspace(0, len(level_scans) - 1, read_probe).round().astype(int)
+            probe = [level_scans[i] for i in sorted(set(picks.tolist()))]
+        else:
+            probe = level_scans
+        modes = {}
+        headers = []
+        names = tuple(self.MGF_STREAM_ARRAYS)
+        for mode in ("centroid", "recorded"):
+            ok, failed, arrays, error = 0, 0, set(), ""
+            for scan in probe:
+                try:
+                    data = self.GetMGFScanData(scan, peak_mode=mode, ms_level=ms_level, peak_arrays=names)
+                    if data is None:
+                        continue
+                    ok += 1
+                    arrays.update(("mz", "intensity"))
+                    arrays.update(data.get("peak_arrays") or ())
+                    header = data.get("scan_header")
+                    if header and header not in headers and len(headers) < 3:
+                        headers.append(header)
+                except Exception as exc:
+                    failed += 1
+                    error = error or str(exc)
+            modes[mode] = {"ok": ok, "failed": failed, "arrays": sorted(arrays), "error": error}
         return {
             "ms_level": ms_level,
             "first_scan": first, "last_scan": last,
@@ -2103,7 +2110,11 @@ class MetaXtract:
             "sampled_scans": examined, "sampled": examined < total,
             "level_scans": estimated,
             "centroid_scans": counts["centroid"], "profile_scans": counts["profile"],
-            "arrays": sorted(arrays), "example_headers": headers,
+            "probed_scans": len(probe),
+            "modes": modes,
+            # Arrays available with the default centroid peaks.
+            "arrays": modes["centroid"]["arrays"],
+            "example_headers": headers,
         }
 
     def GetMGFPrecursorIntensityFromScanNumber(self, scanNumber, isolation_mz, width, master_scan=None):

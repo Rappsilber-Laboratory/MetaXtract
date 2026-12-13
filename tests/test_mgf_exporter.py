@@ -351,6 +351,30 @@ class MGFLevelAndColumnTests(unittest.TestCase):
             MGFExporter(rt_range=(0.4, 0.6)).export(self.reader, self.output)
         self.assertFalse(self.output.exists())
 
+    def test_preflight_accepts_valid_settings_without_writing(self):
+        self.assertEqual(MGFExporter(ms_level=1, rt_range=(0.5, 3.0)).preflight(self.reader), [])
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_reports_ranges_and_levels_that_cannot_export(self):
+        self.assertRegex(MGFExporter(scan_range=(50, 60)).preflight(self.reader)[0], "outside")
+        self.assertRegex(MGFExporter(rt_range=(10, 20)).preflight(self.reader)[0], "contains no scans")
+        self.assertRegex(MGFExporter(scan_range=(3, 3)).preflight(self.reader)[0], "No MS2 scans in the selected range")
+
+    def test_preflight_reports_unreadable_centroid_spectra_with_hint(self):
+        original = self.reader.GetMGFScanData
+
+        def no_centroid(scan, **kw):
+            if kw.get("peak_mode", "centroid") == "centroid" and scan % 2:
+                raise ValueError(f"No centroid data available for profile scan {scan}")
+            return original(scan, **kw)
+
+        self.reader.GetMGFScanData = no_centroid
+        problems = MGFExporter(ms_level=1).preflight(self.reader)
+        self.assertRegex(problems[0], "cannot be read with centroid peaks.*Choose recorded peaks")
+        self.assertEqual(MGFExporter(ms_level=1, peak_mode="recorded").preflight(self.reader), [])
+        with self.assertRaisesRegex(ValueError, "choose recorded peaks"):
+            MGFExporter(ms_level=1).export(self.reader, self.output)
+
     def test_ms1_outputs_use_suffix(self):
         plan = plan_mgf_outputs(["/data/a/sample.raw"], "/out", "_MS1")
         self.assertEqual(list(plan.values())[0].name, "sample_MS1.mgf")

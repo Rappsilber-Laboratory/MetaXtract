@@ -297,12 +297,58 @@ class MGFExporter:
                         last_update = now
                 check_stop()
             if not summary.spectra_written:
-                raise ValueError(f"No exportable MS{self.ms_level} spectra. {summary.describe()}")
+                hint = ""
+                if summary.skipped.get("read_error") and self.peak_mode == "centroid":
+                    hint = " Profile scans without centroid data cannot be centroided; choose recorded peaks."
+                raise ValueError(f"No exportable MS{self.ms_level} spectra.{hint} {summary.describe()}")
             check_stop()
             self._publish(staged, [output, metadata], Path(temporary))
         if on_progress:
             on_progress(total, total, summary.spectra_written)
         return summary
+
+    def preflight(self, reader, *, max_scans=20000, max_spectra=3):
+        """Dry-run these settings on an open reader without writing anything.
+
+        Returns a list of human-readable problems; empty means the export
+        should work. Checks that the scan/RT range fits the file and that the
+        first spectra of this MS level in the range can be read with the
+        chosen peak mode. Ranges longer than ``max_scans`` with no spectrum
+        of this level among their first scans are not reported.
+        """
+        try:
+            first, last = self._scan_bounds(reader)
+        except ValueError as exc:
+            return [str(exc)]
+        if first > last:
+            return [f"RT range {self.rt_range[0]:g}-{self.rt_range[1]:g} min contains no scans of this file"]
+        readable, errors, examined = 0, [], 0
+        for scan in range(first, last + 1):
+            if examined >= max_scans or readable >= max_spectra or len(errors) >= max_spectra:
+                break
+            examined += 1
+            try:
+                spectrum = self._read(reader, scan)
+            except Exception as exc:
+                errors.append(f"scan {scan}: {_text(exc)}")
+                continue
+            if spectrum is None:
+                continue
+            rt = finite_number(spectrum.get("retention_time_minutes"))
+            if self.rt_range and (rt is None or not self.rt_range[0] <= rt <= self.rt_range[1]):
+                continue
+            readable += 1
+        if readable:
+            return []
+        if errors:
+            hint = (" Choose recorded peaks: profile scans without centroid data cannot be centroided."
+                    if self.peak_mode == "centroid" else "")
+            return [f"MS{self.ms_level} spectra cannot be read with {self.peak_mode} peaks "
+                    f"({errors[0]}).{hint}"]
+        if examined >= last - first + 1:
+            where = "the selected range" if (self.scan_range or self.rt_range) else "this file"
+            return [f"No MS{self.ms_level} scans in {where} (scans {first}-{last})"]
+        return []
 
     def _acquisition_label(self):
         return self.acquisition if self.ms_level == 2 else ""
