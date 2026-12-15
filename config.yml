@@ -20,6 +20,13 @@ mgf:
   acquisition: recorded  # recorded | dda | dia
   peak_mode: centroid    # centroid | recorded (keep profile points and zeros)
   overwrite: false
+  ms_levels: [2]         # 2 -> <sample>.mgf, 1 -> <sample>_MS1.mgf; e.g. [1, 2]
+  # Extra per-peak columns after m/z and intensity (non-standard MGF):
+  # resolution, noise, baseline, charge, signal_to_noise (= intensity / noise)
+  columns: []
+  title_scan_header: true  # add the scan header (filter string) to TITLE
+  scan_range: null         # e.g. [100, 200]; [150, 150] exports one scan
+  rt_range_minutes: null   # e.g. [10.0, 20.5]
 
 visualisation:
   enabled: true

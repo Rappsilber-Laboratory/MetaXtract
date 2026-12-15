@@ -191,10 +191,30 @@ class MGFExporterTests(unittest.TestCase):
                 raise OSError("disk full")
             return link(source, target)
 
-        with patch("mgf_exporter.os.link", side_effect=fail_companion):
+        replace = os.replace
+
+        def fail_companion_replace(source, target):
+            if str(target).endswith(".tsv"):
+                raise OSError("disk full")
+            return replace(source, target)
+
+        # Both the hard link and the no-hard-link fallback fail for the TSV.
+        with patch("mgf_exporter.os.link", side_effect=fail_companion), \
+                patch("mgf_exporter.os.replace", side_effect=fail_companion_replace):
             with self.assertRaises(OSError):
                 MGFExporter().export(self.reader, self.output)
         self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_filesystem_without_hard_links_still_publishes(self):
+        with patch("mgf_exporter.os.link", side_effect=PermissionError("Operation not permitted")):
+            result = MGFExporter().export(self.reader, self.output)
+            self.assertEqual(result.spectra_written, 3)
+            self.assertIn("BEGIN IONS", self.output.read_text())
+            self.assertTrue(result.metadata.exists())
+            with self.assertRaises(FileExistsError):
+                MGFExporter().export(self.reader, self.output)
+        self.assertEqual(sorted(p.name for p in self.output.parent.iterdir()),
+                         ["example.mgf", "example.mgf.metadata.tsv"])
 
     def test_overwrite_publication_failure_restores_both_old_files(self):
         import os
@@ -223,6 +243,151 @@ class MGFExporterTests(unittest.TestCase):
         self.assertTrue(_is_cli(args))
         self.assertEqual(args.mgf_acquisition, "dia")
         self.assertEqual(args.mgf_peak_mode, "recorded")
+
+
+class FakeLevelReader:
+    """Reader exposing GetMGFScanData: odd scans MS1 (profile), even scans MS2."""
+    filename = "levels.raw"
+    FirstSpectrumNumber = 1
+    LastSpectrumNumber = 6
+
+    def __init__(self):
+        self.calls = []
+
+    def GetMGFRetentionTime(self, scan):
+        return scan * 0.5
+
+    def GetMGFScanData(self, scan, *, peak_mode="centroid", ms_level=2, peak_arrays=()):
+        self.calls.append((scan, ms_level, tuple(peak_arrays)))
+        level = 1 if scan % 2 else 2
+        if level != ms_level:
+            return None
+        data = dict(masses=[300.0, 100.0, 200.0], intensities=[30.0, 10.0, 0.0],
+                    retention_time_minutes=scan * 0.5, polarity="Positive",
+                    scan_header=f"FTMS + {'p' if level == 1 else 'c'} NSI Full ms{'' if level == 1 else '2'}",
+                    spectrum_type="profile" if level == 1 else "centroid",
+                    peak_source="stored_centroid_stream", centroid_source="stored_centroid_stream",
+                    peak_arrays={name: {"noise": [10.0, 0.0, 5.0], "charge": [2.0, 0.0, 1.0],
+                                        "resolution": [1e5, 2e5, 3e5],
+                                        "baseline": [1.0, 1.0, 1.0]}[name] for name in peak_arrays})
+        if level == 2:
+            data.update(monoisotopic_mz=500.0, isolation_target_mz=500.1, charge=2)
+        return data
+
+
+class MGFLevelAndColumnTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.output = Path(self.temporary.name) / "levels.mgf"
+        self.reader = FakeLevelReader()
+
+    def blocks(self):
+        return [b for b in self.output.read_text().split("BEGIN IONS")[1:]]
+
+    def test_ms1_export_has_no_precursor_and_scan_header_title(self):
+        result = MGFExporter(ms_level=1).export(self.reader, self.output)
+        self.assertEqual(result.spectra_written, 3)
+        self.assertEqual(result.spectrum_types["profile"], 3)
+        text = self.output.read_text()
+        self.assertNotIn("PEPMASS", text)
+        self.assertIn("TITLE=File: levels.raw; scan=1; header=FTMS + p NSI Full ms\nSCANS=1\nRTINSECONDS=30.00000000\n", text)
+        self.assertIn("100 10\n300 30\nEND IONS", text)  # sorted, zero dropped in centroid mode
+        self.assertTrue(all(level == 1 for _scan, level, _arrays in self.reader.calls))
+
+    def test_title_scan_header_can_be_disabled(self):
+        MGFExporter(title_scan_header=False).export(self.reader, self.output)
+        self.assertIn("TITLE=File: levels.raw; scan=2\n", self.output.read_text())
+
+    def test_selected_columns_follow_peaks_through_sorting_and_filtering(self):
+        result = MGFExporter(ms_level=2, peak_mode="recorded",
+                             columns=["signal_to_noise", "charge", "noise"]).export(self.reader, self.output)
+        self.assertEqual(self.reader.calls[0][2], ("noise", "charge"))
+        block = self.blocks()[0]
+        # Column order is fixed: m/z intensity noise charge intensity/noise.
+        self.assertIn("100 10 0 0 NaN\n200 0 5 1 0\n300 30 10 2 3\nEND IONS", block)
+        self.assertIn("# Peak columns: m/z intensity noise charge intensity/noise", self.output.read_text())
+        self.assertEqual(result.spectra_missing_arrays, 0)
+        row = next(csv.DictReader(result.metadata.open(encoding="utf-8"), delimiter="\t"))
+        self.assertEqual(row["peak_columns"], "mz intensity noise charge signal_to_noise")
+        self.assertEqual(row["scan_header"], "FTMS + c NSI Full ms2")
+
+    def test_missing_arrays_are_written_as_nan_and_reported(self):
+        original = self.reader.GetMGFScanData
+        self.reader.GetMGFScanData = lambda scan, **kw: (lambda d: d and dict(d, peak_arrays={}))(original(scan, **kw))
+        result = MGFExporter(columns=["baseline"]).export(self.reader, self.output)
+        self.assertIn("100 10 NaN\n", self.output.read_text())
+        self.assertEqual(result.spectra_missing_arrays, 3)
+        row = next(csv.DictReader(result.metadata.open(encoding="utf-8"), delimiter="\t"))
+        self.assertEqual(row["missing_peak_arrays"], "baseline")
+
+    def test_scan_range_single_scan_and_rt_range(self):
+        result = MGFExporter(scan_range=(4, 4)).export(self.reader, self.output)
+        self.assertEqual((result.spectra_written, result.scans_examined), (1, 1))
+        self.assertIn("SCANS=4\n", self.output.read_text())
+        self.reader.calls.clear()
+        # RT = scan * 0.5 min: 1.0-2.0 min covers scans 2-4.
+        result = MGFExporter(ms_level=1, rt_range=(1.0, 2.0), overwrite=True).export(self.reader, self.output)
+        self.assertEqual((result.first_scan, result.last_scan), (2, 4))
+        self.assertEqual([c[0] for c in self.reader.calls], [2, 3, 4])
+        self.assertEqual(result.spectra_written, 1)
+
+    def test_scan_and_rt_ranges_combine_and_reject_outside_or_reversed(self):
+        result = MGFExporter(scan_range=(1, 6), rt_range=(1.9, 3.0)).export(self.reader, self.output)
+        self.assertEqual((result.first_scan, result.last_scan), (4, 6))
+        with self.assertRaisesRegex(ValueError, "outside"):
+            MGFExporter(scan_range=(10, 20)).export(self.reader, self.output.with_name("x.mgf"))
+        with self.assertRaises(ValueError):
+            MGFExporter(scan_range=(5, 2))
+        with self.assertRaises(ValueError):
+            MGFExporter(rt_range=(1.0, float("nan")))
+        with self.assertRaises(ValueError):
+            MGFExporter(columns=["bogus"])
+        with self.assertRaises(ValueError):
+            MGFExporter(ms_level=3)
+
+    def test_rt_range_without_matching_level_fails_without_output(self):
+        with self.assertRaisesRegex(ValueError, "No exportable MS2"):
+            MGFExporter(rt_range=(0.4, 0.6)).export(self.reader, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_accepts_valid_settings_without_writing(self):
+        self.assertEqual(MGFExporter(ms_level=1, rt_range=(0.5, 3.0)).preflight(self.reader), [])
+        self.assertFalse(self.output.exists())
+
+    def test_preflight_reports_ranges_and_levels_that_cannot_export(self):
+        self.assertRegex(MGFExporter(scan_range=(50, 60)).preflight(self.reader)[0], "outside")
+        self.assertRegex(MGFExporter(rt_range=(10, 20)).preflight(self.reader)[0], "contains no scans")
+        self.assertRegex(MGFExporter(scan_range=(3, 3)).preflight(self.reader)[0], "No MS2 scans in the selected range")
+
+    def test_preflight_reports_unreadable_centroid_spectra_with_hint(self):
+        original = self.reader.GetMGFScanData
+
+        def no_centroid(scan, **kw):
+            if kw.get("peak_mode", "centroid") == "centroid" and scan % 2:
+                raise ValueError(f"No centroid data available for profile scan {scan}")
+            return original(scan, **kw)
+
+        self.reader.GetMGFScanData = no_centroid
+        problems = MGFExporter(ms_level=1).preflight(self.reader)
+        self.assertRegex(problems[0], "cannot be read with centroid peaks.*Choose recorded peaks")
+        self.assertEqual(MGFExporter(ms_level=1, peak_mode="recorded").preflight(self.reader), [])
+        with self.assertRaisesRegex(ValueError, "choose recorded peaks"):
+            MGFExporter(ms_level=1).export(self.reader, self.output)
+
+    def test_ms1_outputs_use_suffix(self):
+        plan = plan_mgf_outputs(["/data/a/sample.raw"], "/out", "_MS1")
+        self.assertEqual(list(plan.values())[0].name, "sample_MS1.mgf")
+
+    def test_cli_flags(self):
+        args = build_arg_parser().parse_args([
+            "--convert-mgf", "--mgf-ms-levels", "1", "2", "--mgf-columns", "noise", "signal_to_noise",
+            "--mgf-scan-range", "5", "5", "--mgf-rt-range", "1.5", "2.5", "--mgf-no-scan-header"])
+        self.assertEqual(args.mgf_ms_levels, [1, 2])
+        self.assertEqual(args.mgf_columns, ["noise", "signal_to_noise"])
+        self.assertEqual(args.mgf_scan_range, [5, 5])
+        self.assertEqual(args.mgf_rt_range, [1.5, 2.5])
+        self.assertTrue(args.mgf_no_scan_header)
 
 
 class MGFRawAdapterTests(unittest.TestCase):
@@ -320,6 +485,26 @@ class MGFRawAdapterTests(unittest.TestCase):
         self.assertIsNone(self.reader.GetMGFScanData(7))
         self.assertEqual(self.reader._mgf_last_ms1_scan, 7)
         self.source.GetScanStatsForScanNumber.assert_not_called()
+
+    def test_ms1_level_returns_profile_scan_with_header_and_no_precursor(self):
+        self.source.GetScanEventForScanNumber.return_value.MSOrder = 1
+        self.source.GetScanStatsForScanNumber.return_value.IsCentroidScan = False
+        self.scan_filter.ToString = lambda: "FTMS + p NSI Full ms [400.0000-1450.0000]"
+        data = self.reader.GetMGFScanData(7, ms_level=1)
+        self.assertEqual(data["spectrum_type"], "profile")
+        self.assertEqual(data["scan_header"], "FTMS + p NSI Full ms [400.0000-1450.0000]")
+        self.assertEqual(data["masses"], [111])
+        self.assertNotIn("monoisotopic_mz", data)
+        self.assertIsNone(self.reader.GetMGFScanData(8, ms_level=2))
+
+    def test_stream_arrays_are_returned_only_when_aligned(self):
+        self.stream.Noises, self.stream.Charges = [5], [2]
+        data = self.reader.GetMGFScanData(8, peak_arrays=("noise", "charge"))
+        self.assertEqual(data["peak_arrays"], {"noise": [5], "charge": [2]})
+        # Recorded peaks that differ from the label stream get no arrays.
+        data = self.reader.GetMGFScanData(8, peak_mode="recorded", peak_arrays=("noise",))
+        self.assertEqual(data["masses"], [100])
+        self.assertEqual(data["peak_arrays"], {})
 
     def test_parent_ms1_arrays_are_cached_and_window_is_summed(self):
         self.reader._mgf_last_ms1_scan = 7
